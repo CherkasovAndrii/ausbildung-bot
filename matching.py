@@ -244,6 +244,27 @@ def evaluate(job: dict, s: dict) -> tuple[int, list[str]] | None:
     return score, badges
 
 
+def requirement_badges(info: dict, user_level: str) -> list[str]:
+    """Значки требований для любой вакансии, без скрытия (для обзора города)."""
+    if not info:
+        return []
+    user = LEVELS.index(user_level)
+    kind, level, hint = info.get("de_kind") or "", info.get("de_level") or "", info.get("de_hint") or ""
+    if kind in ("exact", "hard"):
+        badges = [f"🇩🇪 {level} " + ("✅" if LEVELS.index(level) <= user else "❌ выше твоего")]
+    elif kind == "soft":
+        badges = [f"🇩🇪 «{hint}» " + ("✅" if user >= LEVELS.index("C1") else "⚠️")]
+    elif kind == "ok":
+        badges = [f"🇩🇪 «{hint}» " + ("✅" if user >= LEVELS.index("B2") else "⚠️")]
+    else:
+        badges = ["🇩🇪 не указан"]
+    if info.get("positive"):
+        badges.append("🤝 " + info["positive"])
+    if info.get("zeitarbeit"):
+        badges.append("🏭 Zeitarbeit")
+    return badges
+
+
 def match_jobs(jobs: list[dict], s: dict) -> list[tuple[dict, int, list[str]]]:
     """Подходящие вакансии: сначала по баллам, потом по дате публикации."""
     result = []

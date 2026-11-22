@@ -127,3 +127,11 @@ def test_in_city_radius_and_only_city():
     assert not in_city(job(ort="Berlin", lat=52.52, lon=13.40), cottbus, only=False)      # ~110 км
     ffm = {"name": "Frankfurt am Main", "lat": 50.11, "lon": 8.68, "radius": 50}
     assert not in_city(job(ort="Frankfurt (Oder)", lat=52.34, lon=14.55), ffm, only=True)
+
+
+def test_requirement_badges_show_everything():
+    from matching import requirement_badges
+    assert requirement_badges({"de_kind": "exact", "de_level": "C1"}, "B2") == ["🇩🇪 C1 ❌ выше твоего"]
+    assert requirement_badges({"de_kind": "exact", "de_level": "B1"}, "B2") == ["🇩🇪 B1 ✅"]
+    assert requirement_badges({"de_kind": "", "zeitarbeit": 1}, "B2") == ["🇩🇪 не указан", "🏭 Zeitarbeit"]
+    assert requirement_badges({}, "B2") == []

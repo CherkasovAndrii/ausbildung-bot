@@ -11,8 +11,11 @@ direkt aus diesem Repository deployt.
 ## Funktionen
 
 - **Einstellungen direkt im Bot** (`/settings`): Berufe, Bundesländer, Städte mit Umkreis,
-  Branchen, Ausschlusswörter, frühester Ausbildungsbeginn, Duales Studium ein/aus,
+  Ausschlusswörter, frühester Ausbildungsbeginn, Duales Studium ein/aus,
   Zeitarbeit und private Arbeitsvermittlung ausblenden.
+- **Stadtübersicht** (`/city`): alle Ausbildungsplätze einer beliebigen Stadt über alle Berufe
+  hinweg, gruppiert nach Berufsfeldern, Berufen und Unternehmen, mit wählbarem Umkreis und
+  Sortierung. Einen interessanten Beruf kann man von dort direkt abonnieren.
 - **Stellenliste mit Blättern** (`/list`): 5 Angebote pro Seite, Navigation über Buttons.
   Über der Liste lassen sich gespeicherte Städte auswählen („nur in der Stadt“ oder „im
   Umkreis“), dazu Sortierung nach Eignung, Entfernung oder Aktualität.
@@ -20,6 +23,8 @@ direkt aus diesem Repository deployt.
   den meisten Angeboten, jeweils per Button aufrufbar.
 - **Benachrichtigungen**: Neue passende Stellen kommen gesammelt in einer Nachricht statt
   als einzelne Meldungen.
+- **Ausbildungsvergütung**: Ist sie in der Anzeige angegeben, zeigt die Stellenkarte die
+  Vergütung im ersten Ausbildungsjahr.
 - **Bewertung nach Anforderungen**: Der Bot lädt die Stellenbeschreibung jeder passenden
   Stelle und wertet die Deutschanforderungen aus (siehe unten). Stellen über dem eigenen
   Niveau werden ausgeblendet, die übrigen nach Eignung sortiert.
@@ -64,6 +69,7 @@ Der Bot ist nicht öffentlich: Nutzen dürfen ihn nur Personen auf einer Whiteli
 |---|---|
 | `/start` | Abonnieren |
 | `/list` | Passende Stellen anzeigen |
+| `/city` | Alle Ausbildungsplätze in einer Stadt nach Berufsfeldern, Berufen und Unternehmen |
 | `/settings` | Suchfilter einstellen |
 | `/check` | Sofort nach neuen Stellen suchen |
 | `/stats` | Statistik: aktive Stellen, wegen Deutschanforderungen ausgeblendete, Top-Orte und -Arbeitgeber |
@@ -75,6 +81,8 @@ Der Bot ist nicht öffentlich: Nutzen dürfen ihn nur Personen auf einer Whiteli
 | Datei | Inhalt |
 |---|---|
 | `bot.py` | Telegram-Oberfläche, Zugriffsschutz, Zeitplanung, Benachrichtigungen |
+| `explore.py` | Stadtübersicht: Abfrage nach Ort, Gruppierung, Zwischenspeicher |
+| `ui.py` | Gemeinsame Darstellung (Buttons, Stellenkarte) |
 | `api.py` | Anfragen an die Jobsuche-API (Suche, Stellendetails) und Geokodierung von Städten |
 | `matching.py` | Filter, Auswertung der Deutschanforderungen, Bewertung und Sortierung |
 | `db.py` | SQLite: Stellen, Nutzer mit ihren Einstellungen, Einladungen, Benachrichtigungen |
@@ -89,6 +97,11 @@ Ablauf:
 2. Im Hintergrund lädt er die Stellenbeschreibungen in Paketen (`ENRICH_BATCH` alle
    `ENRICH_INTERVAL_MIN` Minuten), neue Stellen zuerst, und wertet die Anforderungen aus.
 3. Neue Stellen, die zu den Filtern eines Nutzers passen, werden ihm als Liste geschickt.
+
+Die Stadtübersicht fragt die API live nach Ort und Umkreis ab, ohne Berufsfilter. Die
+Berufsfelder stammen aus den Facetten der API-Antwort, Berufe und Unternehmen werden aus den
+geladenen Stellen gezählt. Ergebnisse werden einige Stunden im Speicher gehalten;
+Deutschanforderungen und Vergütung werden nur für die gerade angezeigten Stellen nachgeladen.
 
 Die API liefert je nach Endpunkt unterschiedliche Formate (v4 und v6). `api.py` probiert die
 bekannten Endpunkte der Reihe nach durch, merkt sich den funktionierenden und normalisiert
@@ -115,6 +128,8 @@ Die Tests decken die fachlich kritischen Teile ab:
 - **Filter**: Bundesländer und Städte mit Umkreis, Unterscheidung „nur in der Stadt“
   (z. B. Frankfurt am Main vs. Frankfurt (Oder)), Ausschlusswörter, Ausbildungsbeginn,
   Duales Studium, Zeitarbeit, Sortierung.
+- **API-Daten**: Normalisierung des v6-Formats, Vergütungsangaben, Facetten,
+  Gruppierung der Stadtübersicht.
 - **Zugriffsschutz**: Whitelist, Schutz des Inhabers vor dem Entfernen, Einmal-Einladungen
   inklusive Ablauf.
 

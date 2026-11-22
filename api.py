@@ -4,6 +4,7 @@ import asyncio
 import base64
 import json
 import logging
+import re
 
 import httpx
 
@@ -171,6 +172,44 @@ async def fetch_term(http: httpx.AsyncClient, term: str) -> list[dict]:
     return rows
 
 
+async def search_city(http: httpx.AsyncClient, wo: str, umkreis: int, berufsfeld: str = "",
+                      max_pages: int = 15) -> dict:
+    """Все места Ausbildung в городе (по всем профессиям): строки, всего, фасеты."""
+    rows: list[dict] = []
+    total, facets = 0, {}
+    for page in range(1, max_pages + 1):
+        params = {"angebotsart": ANGEBOTSART_AUSBILDUNG, "wo": wo, "umkreis": umkreis,
+                  "page": page, "size": PAGE_SIZE}
+        if berufsfeld:
+            params["berufsfeld"] = berufsfeld
+        data = await _get(http, SEARCH_URLS, params=params)
+        if data is None:
+            raise ApiError("все эндпоинты поиска ответили 403/404")
+        items = data.get("stellenangebote") or data.get("ergebnisliste") or []
+        if page == 1:
+            total = int(data.get("maxErgebnisse") or 0)
+            facets = data.get("facetten") or {}
+        rows += [r for r in (normalize(i, "") for i in items) if r]
+        if len(items) < PAGE_SIZE or page * PAGE_SIZE >= total:
+            break
+        await asyncio.sleep(0.3)
+    return {"rows": rows, "total": total, "facets": facets}
+
+
+def facet_counts(facets: dict, name: str) -> dict[str, int]:
+    """Счётчики фасета: {"Informatik": 12, ...}."""
+    counts = (facets.get(name) or {}).get("counts") or {}
+    return {str(k): int(v) for k, v in counts.items() if str(v).isdigit()}
+
+
+def _euro(value) -> str:
+    """1100 / '1.100,00' / '1100 €' -> '1100'"""
+    if isinstance(value, (int, float)):
+        return str(int(value)) if value > 0 else ""
+    m = re.search(r"\d[\d.\s]*", str(value or ""))
+    return re.sub(r"\D", "", m.group(0)) if m else ""
+
+
 # ------------------------------------------------------------------ детали
 
 
@@ -186,7 +225,9 @@ async def fetch_details(http: httpx.AsyncClient, refnr: str) -> dict | None:
         "stellenangebotsbeschreibung",
     )
     DETAIL_KEYS.update(data)
+    pay = [_euro(data.get(f"ausbildungsverguetungJahr{y}")) for y in range(1, 5)]
     return {
+        "verguetung": "/".join(p for p in pay if p),  # «1100/1200/1300» по годам
         "beschreibung": str(text or ""),
         "branchengruppe": _text(_first(data, "branchengruppe", "branchenGruppe", "wirtschaftszweig")),
         "branche": _text(_first(data, "branche", "branchenbezeichnung")),

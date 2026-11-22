@@ -9,7 +9,7 @@ from datetime import datetime, timedelta
 from config import ACTIVE_WINDOW_HOURS, DB_PATH, DEFAULT_TERMS
 
 FMT = "%Y-%m-%d %H:%M:%S"
-SCHEMA_VERSION = "4"
+SCHEMA_VERSION = "5"
 
 DEFAULT_SETTINGS = {
     "terms": [],          # профессии (заполняется DEFAULT_TERMS)
@@ -24,6 +24,8 @@ DEFAULT_SETTINGS = {
     "dual": True,         # показывать Duales Studium
     "no_zeitarbeit": False,  # скрывать Zeitarbeit и частные кадровые агентства
     "notify": True,       # присылать уведомления о новых
+    "explore": {"city": "", "r": 0},  # последний открытый обзор города
+    "explore_recent": [],             # недавно просмотренные города
 }
 
 JOB_COLUMNS = [
@@ -56,6 +58,7 @@ JOB_COLUMNS = [
     ("de_hint", "TEXT DEFAULT ''"),         # фраза из описания
     ("positive", "TEXT DEFAULT ''"),        # Sprachkurs, für Geflüchtete, international
     ("zeitarbeit", "INTEGER DEFAULT 0"),    # Arbeitnehmerüberlassung или частное агентство
+    ("verguetung", "TEXT DEFAULT ''"),      # зарплата по годам обучения: 1100/1200/1300
 ]
 CHAT_COLUMNS = [
     ("chat_id", "INTEGER PRIMARY KEY"),
@@ -120,8 +123,8 @@ def init_db() -> None:
             con.execute(
                 "UPDATE jobs SET is_initial=1, begriffe='|' || suchbegriff || '|' WHERE begriffe=''"
             )
-        elif schema == "3":
-            # в схеме 3 не сохранялся признак Zeitarbeit — перезагрузим описания
+        elif schema in ("3", "4"):
+            # в схемах 3–4 не сохранялись Zeitarbeit и зарплата — перезагрузим описания
             con.execute("UPDATE jobs SET details_status=NULL WHERE details_status='ok'")
         con.execute("UPDATE chats SET notify_since=? WHERE notify_since=''", (now_str(),))
     set_meta("schema", SCHEMA_VERSION)
@@ -358,7 +361,7 @@ def save_details(refnr: str, info: dict | None, status: str, now: str) -> None:
             "UPDATE jobs SET details_status=:status, details_at=:now, beschreibung=:beschreibung, "
             "branchengruppe=:branchengruppe, branche=:branche, fluechtlinge=:fluechtlinge, "
             "de_level=:de_level, de_kind=:de_kind, de_hint=:de_hint, positive=:positive, "
-            "zeitarbeit=:zeitarbeit WHERE refnr=:refnr",
+            "zeitarbeit=:zeitarbeit, verguetung=:verguetung WHERE refnr=:refnr",
             {**info, "status": status, "now": now, "refnr": refnr},
         )
 

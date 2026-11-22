@@ -8,7 +8,6 @@
 """
 
 import asyncio
-import html
 import json
 import logging
 import re
@@ -20,13 +19,12 @@ import httpx
 from telegram import (
     BotCommand,
     BotCommandScopeChat,
-    InlineKeyboardButton,
     InlineKeyboardMarkup,
     LinkPreviewOptions,
     Update,
 )
 from telegram.constants import ParseMode
-from telegram.error import BadRequest, Forbidden, TelegramError
+from telegram.error import Forbidden, TelegramError
 from telegram.ext import (
     Application,
     ApplicationHandlerStop,
@@ -41,7 +39,9 @@ from telegram.ext import (
 
 import api
 import db
+import explore
 import matching
+from ui import B, de_date, edit, esc, format_item
 from config import (
     BOT_TOKEN,
     CHECK_INTERVAL_HOURS,
@@ -58,20 +58,6 @@ log = logging.getLogger("ausbildung-bot")
 LOCK = asyncio.Lock()       # одна операция с API за раз
 PAGE_SIZE = 5
 MAX_TERMS = 10
-JOB_URL = "https://www.arbeitsagentur.de/jobsuche/jobdetail/{refnr}"
-esc = html.escape
-
-
-def B(text: str, data: str) -> InlineKeyboardButton:
-    return InlineKeyboardButton(text, callback_data=data)
-
-
-def de_date(iso: str) -> str:
-    """2027-08-01 -> 01.08.2027"""
-    try:
-        return datetime.strptime(iso, "%Y-%m-%d").strftime("%d.%m.%Y")
-    except ValueError:
-        return iso
 
 
 # ================================================================= доступ
@@ -436,8 +422,7 @@ async def scheduled_enrich(context: ContextTypes.DEFAULT_TYPE) -> None:
                 return
             async with api.client() as http:
                 done = await enrich(http, todo)
-            log.info("Описания вакансий: загружено %s из %s, отраслей в базе: %s",
-                     done, len(todo), len(db.branch_counts()))
+            log.info("Описания вакансий: загружено %s из %s", done, len(todo))
             if api.DETAIL_KEYS and not context.bot_data.get("keys_logged"):
                 context.bot_data["keys_logged"] = True
                 log.info("Поля в описаниях вакансий: %s", ", ".join(sorted(api.DETAIL_KEYS)))
@@ -447,25 +432,6 @@ async def scheduled_enrich(context: ContextTypes.DEFAULT_TYPE) -> None:
 
 
 # ================================================================= список
-
-
-def format_item(n: int, job: dict, badges: list[str]) -> str:
-    title = job["titel"] or job["beruf"] or "Ausbildung"
-    lines = [f"<b>{n}. {esc(title)}</b>"]
-    where = " ".join(x for x in (job["plz"], job["ort"]) if x)
-    if job["region"] and job["region"].lower() not in (job["ort"] or "").lower():
-        where += f" ({job['region']})"
-    sub = [f"🏢 {esc(job['arbeitgeber'])}" if job["arbeitgeber"] else "", f"📍 {esc(where)}" if where.strip() else ""]
-    lines.append(" · ".join(x for x in sub if x))
-    info = [f"🗓 с {de_date(job['eintrittsdatum'])}" if job["eintrittsdatum"] else ""] + [esc(b) for b in badges]
-    lines.append(" · ".join(x for x in info if x))
-    links = [f'<a href="{esc(JOB_URL.format(refnr=job["refnr"]))}">Открыть</a>']
-    if job["externe_url"]:
-        links.append(f'<a href="{esc(job["externe_url"])}">сайт фирмы</a>')
-    if job["veroeffentlicht"]:
-        links.append(f"опубл. {de_date(job['veroeffentlicht'])}")
-    lines.append(" · ".join(links))
-    return "\n".join(line for line in lines if line)
 
 
 SORTS = {"s": ("⭐ Лучшие", "Сначала самые подходящие"),
@@ -613,6 +579,7 @@ def cities_overview(chat_id: int, kind: str, context) -> tuple[str, InlineKeyboa
         buttons = [B(f"{ort[:20]} ({n})", pg(kind, f"o{i}", "s", 0)) for i, (ort, n) in enumerate(top)]
         rows += [buttons[k:k + 2] for k in range(0, len(buttons), 2)]
     rows.append([B("➕ Добавить свой город", "ct:addl")])
+    rows.append([B("🔭 Все Ausbildung в любом городе", "ex:pick")])
     rows.append([B("⬅️ К списку", pg(kind, "", "s", 0))])
     return "\n".join(lines), InlineKeyboardMarkup(rows)
 
@@ -638,7 +605,6 @@ def settings_text(s: dict) -> str:
         f"🔎 <b>Профессии:</b> {esc(_short(s['terms'], '— (ничего не ищу)'))}",
         f"🗺 <b>Земли:</b> {esc(_short(s['laender'], 'все'))}",
         f"🏙 <b>Города:</b> {esc(_short(cities, '—'))}",
-        f"🏢 <b>Отрасли:</b> {esc(_short(s['branchen'], 'все', 2))}",
         f"🚫 <b>Исключения:</b> {esc(_short(s['exclude'], '—'))}",
         f"🇩🇪 <b>Мой немецкий:</b> {de}",
         f"🗓 <b>Начало:</b> {'с ' + de_date(s['min_start']) if s['min_start'] else 'любое'}",
@@ -693,23 +659,6 @@ def menu(section: str, chat_id: int, context: ContextTypes.DEFAULT_TYPE, s: dict
                 "только один город, нажми на его кнопку над списком вакансий или открой «🗺 По городам».")
         return text, InlineKeyboardMarkup(rows + [back])
 
-    if section == "branchen":
-        options = db.branch_counts()
-        names = [n for n, _ in options]
-        names += [n for n in s["branchen"] if n not in names]
-        context.chat_data["br_opts"] = names
-        counts = dict(options)
-        rows = [[B(f"{check(n in s['branchen'])}{n[:40]} ({counts.get(n, 0)})", f"br:{i}")]
-                for i, n in enumerate(names)]
-        rows.append([B(check(not s["branchen"]) + "Все отрасли", "br:all")])
-        text = ("🏢 <b>Отрасли работодателя</b>\nЧем занимается фирма, по данным Arbeitsagentur. "
-                "В скобках — число активных вакансий.")
-        if not options:
-            text += "\n\n⏳ Данные об отраслях ещё собираются из описаний вакансий, загляни позже."
-        else:
-            text += "\nЕсли выбрать отрасли, вакансии с ещё не загруженным описанием скрываются."
-        return text, InlineKeyboardMarkup(rows + [back])
-
     if section == "excl":
         rows = [[B(f"❌ {w}", f"ex:del:{i}")] for i, w in enumerate(s["exclude"])]
         rows.append([B("➕ Добавить слова", "ex:add")])
@@ -744,7 +693,7 @@ def menu(section: str, chat_id: int, context: ContextTypes.DEFAULT_TYPE, s: dict
     count = len(matching.match_jobs(db.active_jobs(), s))
     rows = [
         [B("🔎 Профессии", "st:terms"), B("🗺 Земли", "st:laender")],
-        [B("🏙 Города", "st:cities"), B("🏢 Отрасли", "st:branchen")],
+        [B("🏙 Города", "st:cities"), B("🔭 Обзор города", "ex:pick")],
         [B("🚫 Исключения", "st:excl"), B("🇩🇪 Немецкий", "st:de")],
         [B("🗓 Начало", "st:start"), B(f"🎓 Duales Studium: {'да' if s['dual'] else 'нет'}", "tg:dual")],
         [B(f"🏭 Zeitarbeit: {'скрыта' if s['no_zeitarbeit'] else 'да'}", "tg:zeit"),
@@ -755,14 +704,6 @@ def menu(section: str, chat_id: int, context: ContextTypes.DEFAULT_TYPE, s: dict
     return text, InlineKeyboardMarkup(rows)
 
 
-async def edit(query, text: str, kb) -> None:
-    try:
-        await query.edit_message_text(text, reply_markup=kb)
-    except BadRequest as err:
-        if "not modified" not in str(err).lower():
-            raise
-
-
 def _toggle(items: list, value) -> None:
     items.remove(value) if value in items else items.append(value)
 
@@ -771,6 +712,8 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     query = update.callback_query
     data = query.data or ""
     chat_id = query.message.chat.id
+    if data.startswith("ex:"):
+        return await explore.on_callback(query, context, load_new_term)
     if data.startswith(("acc:", "usr:")):
         return await on_access_callback(query, context)
     await query.answer()
@@ -831,14 +774,6 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         if idx < len(s["exclude"]):
             s["exclude"].pop(idx)
         section = "excl"
-    elif data == "br:all":
-        s["branchen"], section = [], "branchen"
-    elif data.startswith("br:"):
-        options = context.chat_data.get("br_opts") or []
-        idx = int(data[3:])
-        if idx < len(options):
-            _toggle(s["branchen"], options[idx])
-        section = "branchen"
     elif data == "ms:custom":
         prompt = "start"
     elif data.startswith("ms:"):
@@ -913,6 +848,9 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     kind = context.chat_data.pop("await", None)
     chat_id = update.effective_chat.id
     text = (update.message.text or "").strip()
+    if kind == "explore":
+        await explore.open_city(update.message, chat_id, text)
+        return
     if not kind:
         await update.message.reply_text("Настройки поиска — /settings, список вакансий — /list.")
         return
@@ -970,6 +908,7 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 HELP = (
     "/list — подходящие вакансии списком\n"
+    "/city — все Ausbildung в любом городе: по сферам, профессиям, компаниям\n"
     "/settings — профессии, земли, города, отрасли, немецкий\n"
     "/check — проверить новые вакансии сейчас\n"
     "/stats — статистика\n"
@@ -1001,7 +940,8 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         "и отсеиваю те, где требуют немецкий выше твоего уровня.\n\n"
         f"{settings_text(s)}\n\n{HELP}"
     )
-    kb = InlineKeyboardMarkup([[B("📋 Подходящие вакансии", "ls")], [B("⚙️ Настройки", "st:main")]])
+    kb = InlineKeyboardMarkup([[B("📋 Подходящие вакансии", "ls")], [B("🔭 Обзор города", "ex:pick")],
+                               [B("⚙️ Настройки", "st:main")]])
     await update.message.reply_text(text, reply_markup=kb)
     if db.get_meta("last_check") is None:
         await update.message.reply_text("Запускаю первую проверку, это займёт около минуты…")
@@ -1090,6 +1030,7 @@ async def cmd_stop(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 USER_COMMANDS = [
     BotCommand("list", "Подходящие вакансии"),
+    BotCommand("city", "Все Ausbildung в городе"),
     BotCommand("settings", "Настройки поиска"),
     BotCommand("check", "Проверить сейчас"),
     BotCommand("stats", "Статистика"),
@@ -1139,13 +1080,14 @@ def main() -> None:
     for name, handler in (
         ("start", cmd_start), ("list", cmd_list), ("last", cmd_list), ("settings", cmd_settings),
         ("check", cmd_check), ("stats", cmd_stats), ("help", cmd_help), ("stop", cmd_stop),
-        ("users", cmd_users), ("invite", cmd_invite), ("allow", cmd_allow), ("deny", cmd_deny),
+        ("city", explore.cmd_city), ("users", cmd_users), ("invite", cmd_invite), ("allow", cmd_allow), ("deny", cmd_deny),
     ):
         app.add_handler(CommandHandler(name, handler))
     app.add_handler(CallbackQueryHandler(on_callback))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
     app.job_queue.run_repeating(scheduled_check, interval=CHECK_INTERVAL_HOURS * 3600, first=10)
     app.job_queue.run_repeating(scheduled_enrich, interval=ENRICH_INTERVAL_MIN * 60, first=90)
+    app.job_queue.run_once(explore.self_check, when=40)
     log.info("Бот запущен. Профессии: %s", "; ".join(all_terms()))
     # -1: при старте бесконечно повторять подключение к Telegram, а не падать
     app.run_polling(bootstrap_retries=-1)
