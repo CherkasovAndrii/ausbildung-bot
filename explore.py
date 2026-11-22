@@ -144,12 +144,15 @@ async def overview(s: dict) -> tuple[str, InlineKeyboardMarkup]:
     city, r = state(s)
     entry = await load(city, r)
     total, loaded = entry["total"], len(entry["rows"])
-    place = "только город" if r == 0 else f"город и {r} км вокруг"
+    place = "весь город" if r == 0 else f"{r} км от центра"
     lines = [f"🔭 <b>{esc(city)}</b> · {place}", f"Мест обучения (Ausbildung): <b>{total}</b>"]
     if total > loaded:
         lines.append(f"<i>Профессии и компании посчитаны по первым {loaded} местам.</i>")
     if not total:
         lines.append("\nНичего не нашлось. Попробуй радиус побольше или проверь название города.")
+    elif r:
+        lines.append("<i>Радиус считается от центра: для большого города «10 км» может быть меньше, "
+                     "чем «весь город».</i>")
     counts_row = []
     for kind, (emoji, title) in GROUPS.items():
         groups = group_list(entry, kind)
@@ -164,7 +167,7 @@ async def overview(s: dict) -> tuple[str, InlineKeyboardMarkup]:
     rows = [counts_row] if counts_row else []
     if total:
         rows.append([B(f"📋 Все места ({total})", "ex:l:all:0:n:0")])
-    rows.append([B(_check(r == x) + ("Только город" if x == 0 else f"+{x} км"), f"ex:r:{x}") for x in RADII])
+    rows.append([B(_check(r == x) + ("Весь город" if x == 0 else f"{x} км"), f"ex:r:{x}") for x in RADII])
     last = [B("🔄 Другой город", "ex:pick")]
     if not any(c["name"].lower() == city.lower() for c in s["cities"]):
         last.insert(0, B("📍 В мои города", "ex:add"))
