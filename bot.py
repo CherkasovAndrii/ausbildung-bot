@@ -58,6 +58,7 @@ from config import (
 
 logging.basicConfig(format="%(asctime)s %(levelname)s %(message)s", level=logging.INFO)
 logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("apscheduler").setLevel(logging.WARNING)  # без «Running job …» каждые полминуты
 log = logging.getLogger("ausbildung-bot")
 
 LOCK = asyncio.Lock()       # одна операция с API за раз
@@ -1219,7 +1220,7 @@ def main() -> None:
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
     app.job_queue.run_repeating(scheduled_check, interval=CHECK_INTERVAL_HOURS * 3600, first=10)
     app.job_queue.run_repeating(scheduled_enrich, interval=ENRICH_INTERVAL_MIN * 60, first=90)
-    app.job_queue.run_repeating(scheduled_reparse, interval=30, first=5)
+    app.job_queue.run_repeating(scheduled_reparse, interval=60, first=5)
     app.job_queue.run_once(explore.self_check, when=40)
     log.info("Бот запущен. Профессии: %s", "; ".join(all_terms()))
     # -1: при старте бесконечно повторять подключение к Telegram, а не падать
