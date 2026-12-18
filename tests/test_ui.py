@@ -52,7 +52,7 @@ def test_rank_details_have_map_button():
 
 def test_street_is_stored_and_optional(tmp_db):
     row = api.normalize({"refnr": "s1", "titel": "Ausbildung", "arbeitsort": {
-        "plz": "3046", "ort": "Cottbus", "strasse": "Hauptstraße 5", "koordinaten": {"lat": 51.7, "lon": 14.3}}}, "X")
+        "plz": "3046", "ort": "Cottbus", "strasse": "Hauptstraße", "hausnummer": "5", "koordinaten": {"lat": 51.7, "lon": 14.3}}}, "X")
     assert (row["plz"], row["strasse"], row["lat"]) == ("03046", "Hauptstraße 5", 51.7)
     db.save_jobs([row, api_row("s2")], db.now_str(), initial=False)        # у s2 улицы нет вовсе
     jobs = {j["refnr"]: j for j in db.jobs_by_refnrs(["s1", "s2"])}

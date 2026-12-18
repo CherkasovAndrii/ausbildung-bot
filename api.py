@@ -141,7 +141,8 @@ def normalize(item: dict, term: str) -> dict | None:
         "plz": str(addr["plz"]).zfill(5) if addr.get("plz") else "",
         "ort": _text(addr.get("ort")),
         "region": region_name(_text(addr.get("region"))),
-        "strasse": _text(addr.get("strasse")),   # бывает не у всех вакансий
+        # в ответе v6: strasse и hausnummer отдельно; бывают не у всех вакансий
+        "strasse": " ".join(x for x in (_text(addr.get("strasse")), _text(addr.get("hausnummer"))) if x),
         "eintrittsdatum": _datum(_first(item, "eintrittsdatum", "eintrittszeitraum")),
         "veroeffentlicht": _datum(_first(
             item, "aktuelleVeroeffentlichungsdatum", "veroeffentlichungszeitraum",
