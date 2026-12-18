@@ -1,10 +1,12 @@
-"""Фильтры вакансий, разбор требований к немецкому и оценка «насколько подходит»."""
+"""Фильтры вакансий и ранг A–D по немецкому (сами требования разбирает german.py)."""
 
+import json
 import math
 import re
 from datetime import date, timedelta
+from functools import lru_cache
 
-LEVELS = ["A1", "A2", "B1", "B2", "C1", "C2"]
+from german import LEVELS
 
 LAENDER = [
     "Baden-Württemberg", "Bayern", "Berlin", "Brandenburg", "Bremen", "Hamburg",
@@ -12,121 +14,6 @@ LAENDER = [
     "Rheinland-Pfalz", "Saarland", "Sachsen", "Sachsen-Anhalt", "Schleswig-Holstein",
     "Thüringen",
 ]
-
-# ------------------------------------------------- требования к немецкому
-
-_LEVEL_RE = re.compile(r"(?<![a-z0-9])([abc])\s?[-–]?\s?([12])(?![a-z0-9])")
-_DE_RE = re.compile(r"deutsch(?!land)")
-_DE_WORD_RE = re.compile(r"deutsch(?!land)[\w-]*")
-_OTHER_LANG_RE = re.compile(
-    r"englisch|english|französisch|franzoesisch|spanisch|polnisch|russisch|türkisch|"
-    r"tuerkisch|italienisch|arabisch|ukrainisch|niederländisch|chinesisch"
-)
-# названия компаний со словом «Deutsche», которые не про язык
-_COMPANY_RE = re.compile(
-    r"deutsche[nr]? (bahn|telekom|post|bank|bundesbahn|rentenversicherung|bundesbank|"
-    r"lufthansa|börse|vermögensberatung|bildung|angestellten)"
-)
-_HARD = [
-    (re.compile(r"muttersprach"), "C2"),
-    (re.compile(r"verhandlungssicher"), "C1"),
-]
-_SOFT_RE = re.compile(
-    r"fließend|fliessend|sehr gute?[nrs]?|ausgezeichnete?[nrs]?|exzellente?[nrs]?|"
-    r"perfekte?[nrs]?|einwandfreie?[nrs]?|hervorragende?[nrs]?|sehr sicher"
-)
-_OK_RE = re.compile(r"(?<![a-zäöüß])(gute?[nrs]?|solide[nrs]?|grundkenntnisse|ausreichende?[nrs]?)(?![a-zäöüß])")
-_POSITIVE = [
-    (re.compile(r"sprachkurs|deutschkurs|sprachförder|sprachfoerder|sprachunterricht"), "Sprachkurs"),
-    (re.compile(r"geflüchtet|gefluechtet|flüchtling|fluechtling"), "для беженцев"),
-    (re.compile(
-        r"internationale[nr]? (bewerb|azubi|talent|fachkr)|aus dem ausland|ausländische|"
-        r"migrationshintergrund|alle nationalitäten|jeder herkunft"
-    ), "international"),
-]
-
-
-def _clean(text: str) -> str:
-    text = re.sub(r"<[^>]+>", " ", text or "")
-    text = re.sub(r"\s+", " ", text).lower()
-    return _COMPANY_RE.sub("firma", text)
-
-
-def _near_german(text: str, start: int, end: int, window: int) -> bool:
-    """Относится ли фраза на позиции start..end к немецкому, а не к другому языку."""
-    lo, hi = max(0, start - window), min(len(text), end + window)
-    seg, pos = text[lo:hi], start - lo
-    de = [m.start() for m in _DE_RE.finditer(seg)]
-    if not de:
-        return False
-    other = [m.start() for m in _OTHER_LANG_RE.finditer(seg)]
-    if not other:
-        return True
-    return min(abs(p - pos) for p in de) <= min(abs(p - pos) for p in other)
-
-
-def _level_is_german(text: str, start: int, end: int) -> bool:
-    """К какому языку относится уровень (B2, C1…) на позиции start..end.
-
-    Берём язык, упомянутый ближе всего перед уровнем («Deutschkenntnisse auf B2»,
-    «Englisch (B2) und Deutsch» -> английский); если перед ним языка нет —
-    первый язык сразу после («B2-Deutschkenntnisse»).
-    """
-    before = text[max(0, start - 70):start]
-    mentions = [(m.start(), "de") for m in _DE_RE.finditer(before)]
-    mentions += [(m.start(), "other") for m in _OTHER_LANG_RE.finditer(before)]
-    if mentions:
-        return max(mentions)[1] == "de"
-    after = text[end:end + 30]
-    mentions = [(m.start(), "de") for m in _DE_RE.finditer(after)]
-    mentions += [(m.start(), "other") for m in _OTHER_LANG_RE.finditer(after)]
-    return bool(mentions) and min(mentions)[1] == "de"
-
-
-def _hint(text: str, start: int, end: int) -> str:
-    """Короткая цитата: ключевая фраза + ближайшее слово на «deutsch»."""
-    lo, hi = max(0, start - 45), min(len(text), end + 45)
-    words = [(m.start() + lo, m.end() + lo) for m in _DE_WORD_RE.finditer(text[lo:hi])]
-    if not words:
-        return text[start:end]
-    ws, we = min(words, key=lambda w: abs(w[0] - start))
-    phrase = text[min(start, ws):max(end, we)].strip(" ,.;:()")
-    return phrase if len(phrase) <= 45 else phrase[:44] + "…"
-
-
-def parse_requirements(text: str) -> dict:
-    """Ищет в описании требования к немецкому и плюсы для иностранцев.
-
-    de_kind: exact — указан уровень (B2, C1…); hard — «Muttersprache» (C2),
-    «verhandlungssicher» (C1); soft — «sehr gute / fließende Deutschkenntnisse»;
-    ok — «gute Deutschkenntnisse»; '' — не указано.
-    """
-    t = _clean(text)
-    res = {"de_level": "", "de_kind": "", "de_hint": "", "positive": ""}
-
-    found = []
-    for m in _LEVEL_RE.finditer(t):
-        if _level_is_german(t, m.start(), m.end()):
-            found.append((LEVELS.index(f"{m.group(1)}{m.group(2)}".upper()), m))
-    if found:
-        idx, m = min(found, key=lambda f: f[0])  # «mindestens B2, idealerweise C1» -> B2
-        res.update(de_level=LEVELS[idx], de_kind="exact", de_hint=_hint(t, m.start(), m.end()))
-    else:
-        for rx, level in _HARD:
-            m = next((m for m in rx.finditer(t) if _near_german(t, m.start(), m.end(), 40)), None)
-            if m:
-                res.update(de_level=level, de_kind="hard", de_hint=_hint(t, m.start(), m.end()))
-                break
-    if not res["de_kind"]:
-        for rx, kind, level in ((_SOFT_RE, "soft", "C1"), (_OK_RE, "ok", "B2")):
-            m = next((m for m in rx.finditer(t) if _near_german(t, m.start(), m.end(), 30)), None)
-            if m:
-                res.update(de_level=level, de_kind=kind, de_hint=_hint(t, m.start(), m.end()))
-                break
-
-    res["positive"] = ", ".join(label for rx, label in _POSITIVE if rx.search(t))
-    return res
-
 
 # --------------------------------------------------------------- фильтры
 
@@ -195,85 +82,319 @@ def prefilter(job: dict, s: dict) -> bool:
     return True
 
 
-def evaluate(job: dict, s: dict) -> tuple[int, list[str]] | None:
-    """Оценка по требованиям. None — не подходит; иначе (баллы, значки)."""
-    if s["branchen"] and (job.get("branchengruppe") or "") not in s["branchen"]:
-        return None
-    if s.get("no_zeitarbeit") and job.get("zeitarbeit"):
-        return None
-    score, badges = 0, []
-    user = LEVELS.index(s["de_level"])
-    kind, level = job.get("de_kind") or "", job.get("de_level") or ""
-    hint = job.get("de_hint") or ""
-    pending = job.get("details_status") is None
+# ======================================================== ранг по немецкому
+#
+# Ранг оценивает только соответствие уровня немецкого из настроек требованиям вакансии,
+# а не шансы получить место. Личный ранг не хранится в базе: сменил B1 на B2 —
+# всё пересчитывается сразу.
+#
+#   🟢 A — явный текущий минимум выполнен или немецкий явно не нужен
+#   🔵 B — только пожелание или обычная словесная формулировка без уровня
+#   🟡 C — нужна проверка: нет данных, противоречие, сильная формулировка
+#          («sehr gut», «fließend», «verhandlungssicher», «Muttersprache»), условие,
+#          альтернатива, будущий порог выше текущего уровня
+#   🔴 D — надёжный, безусловный, действующий сейчас обязательный уровень выше твоего
 
-    if kind in ("exact", "hard"):
-        if LEVELS.index(level) > user:
-            return None
-        badges.append(f"🇩🇪 {level} ✅")
-        score += 3 if kind == "exact" else 2
-    elif kind == "soft":
-        if user >= LEVELS.index("C1"):
-            badges.append(f"🇩🇪 «{hint}» ✅")
-            score += 1
-        elif s["strict"]:
-            return None
-        else:
-            badges.append(f"🇩🇪 «{hint}» ⚠️")
-            score -= 2
-    elif kind == "ok":
-        ok = user >= LEVELS.index("B2")
-        badges.append(f"🇩🇪 «{hint}» {'✅' if ok else '⚠️'}")
-        score += 1 if ok else -1
-    elif pending:
-        badges.append("🇩🇪 ⏳")
-    else:
-        if s["hide_unknown"]:
-            return None
-        badges.append("🇩🇪 не указан")
+RANKS = "ABCD"
+RANK_EMOJI = {"A": "🟢", "B": "🔵", "C": "🟡", "D": "🔴"}
+C_FOUND, C_EMPTY, C_NOT_LOADED = 0, 1, 2   # порядок внутри C
+TIMING_RU = {"application": "при подаче", "start": "к началу обучения", "during": "во время обучения"}
+SKILL_RU = {"oral": "устно", "written": "письменно"}
+HIDE_REASONS = {
+    "level": "нужен уровень выше твоего",
+    "strict": "«sehr gute / fließend» при уровне ниже C1",
+    "unknown": "в описании нет требований к немецкому",
+}
 
-    if job.get("positive") or job.get("fluechtlinge"):
-        badges.append("🤝 " + (job.get("positive") or "для беженцев"))
-        score += 1
+
+@lru_cache(maxsize=50000)
+def _parse_summary(raw: str):
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def job_summary(job: dict) -> dict | None:
+    """Сводка разбора (jobs.de_summary) — dict; не изменять, она кешируется."""
+    raw = job.get("de_summary")
+    if isinstance(raw, dict):
+        return raw
+    return _parse_summary(raw) if raw else None
+
+
+def _idx(level: str) -> int:
+    return LEVELS.index(level)
+
+
+def _meets(user: int, f: dict):
+    """True — уровень достаточен, False — нет, None — нельзя сказать (диапазон, «B2+»)."""
+    lo = _idx(f["level"])
+    if f.get("level_max"):
+        hi = _idx(f["level_max"])
+        return True if user > hi else (False if user < lo else None)
+    if user != lo:
+        return user > lo
+    return None if (f.get("modifier") or "").endswith(("+", ".2")) else True
+
+
+def fact_label(f: dict) -> str:
+    """«B2», «C1 письменно», «B2 к началу обучения», «C1 или английский B2»."""
+    parts = [f.get("raw") or f.get("level") or ""]
+    if f.get("skill"):
+        parts.append(SKILL_RU[f["skill"]])
+    if f.get("timing"):
+        parts.append(TIMING_RU[f["timing"]])
+    if f.get("condition"):
+        parts.append("при условии")
+    if f.get("alternative"):
+        parts.append(f"или {f['alternative']}")
+    return " ".join(p for p in parts if p)
+
+
+def _verdict(f: dict, user: int, ulv: str):
+    """Ранг и причина по одному обязательному (или неясному) факту."""
+    if f["role"] not in ("required", "sufficient", "unclear"):
+        return None
+    if f.get("level"):
+        raw = f.get("raw") or f["level"]
+        met = _meets(user, f)
+        if met:
+            if user == _idx(f["level"]) and not f.get("level_max"):
+                return "A", f"Твой {ulv} соответствует " + (
+                    "минимуму" if f["role"] != "unclear" else f"указанному {raw}")
+            return "A", f"Твой {ulv} выше требуемого {raw}"
+        if met is None:
+            return "C", f"Указан {raw} — уточни, хватит ли твоего {ulv}"
+        if f.get("condition"):
+            return "C", f"{raw} нужен только при условии: «{f['condition']}»"
+        if f.get("alternative"):
+            return "C", f"{raw} или {f['alternative']} — проверь второй вариант"
+        if f.get("timing") in ("start", "during"):
+            return "C", f"{raw} нужен {TIMING_RU[f['timing']]}, у тебя пока {ulv}"
+        if f["role"] == "sufficient":
+            return "C", f"«{raw} достаточно», а у тебя {ulv} — проверь"
+        if f["role"] == "unclear" or not f.get("explicit"):
+            return "C", f"{raw} указан без слова «обязательно», у тебя {ulv}"
+        skill = f" {SKILL_RU[f['skill']]}" if f.get("skill") else ""
+        return "D", f"Нужен {raw}{skill}, у тебя {ulv}"
+    phrase = f.get("phrase") or "Deutschkenntnisse"
+    if f.get("verbal") == "strong":
+        if user >= _idx("C2" if f.get("native") else "C1"):
+            return "B", f"«{phrase}» — твой {ulv} обычно подходит"
+        return "C", f"«{phrase}» — часто это C1 и выше, проверь"
+    if f.get("verbal") == "basic":
+        if user >= _idx("B1"):
+            return "A", f"Нужны базовые знания — твоего {ulv} хватает"
+        return "B", "Нужны базовые знания, уровень CEFR не указан"
+    return "B", "Уровень CEFR не указан, обычная формулировка"
+
+
+def german_line(facts: list[dict]) -> str:
+    """Одна строка карточки: «🇩🇪 B2 обязательно · C1 желательно»."""
+    parts = []
+    for role, word in (("required", "обязательно"), ("sufficient", "достаточно"), ("unclear", ""),
+                       ("not_required", "не обязателен"), ("preferred", "желательно")):
+        items = []
+        for f in facts:
+            if f.get("level") and f["role"] == role and fact_label(f) not in items:
+                items.append(fact_label(f))
+        if items:
+            text = ", ".join(items)
+            parts.append(f"уровень {text}" if role == "unclear" else f"{text} {word}")
+    for f in facts:
+        if f.get("level"):
+            continue
+        if f["role"] == "not_required":
+            parts.append("Немецкий не требуется")
+        elif f["role"] == "preferred":
+            parts.append("Немецкий желателен · уровень не указан")
+        elif f["role"] in ("required", "unclear"):
+            if f["role"] == "required" and f.get("verbal") == "normal":
+                parts.append("Немецкий обязателен · уровень не указан")
+            else:
+                parts.append(f"«{f.get('phrase') or 'Deutschkenntnisse'}» · уровень не указан")
+    if not parts:
+        offer = any(f["role"] == "offer" for f in facts)
+        parts.append("В описании требование не найдено" + (" · есть курс немецкого" if offer else ""))
+    line = " · ".join(dict.fromkeys(parts))
+    return "🇩🇪 " + (line if len(line) <= 110 else line[:109] + "…")
+
+
+def _bonus(job: dict) -> int:
+    """Бонусы сортировки (на ранг не влияют): помощь иностранцам и свежая публикация."""
+    bonus = 1 if (job.get("positive") or job.get("fluechtlinge")) else 0
     published = job.get("veroeffentlicht") or ""
     if published and published >= (date.today() - timedelta(days=7)).isoformat():
-        score += 1
-    near = nearest_city(job, s["cities"])
+        bonus += 1
+    return bonus
+
+
+def assess(job: dict, s: dict) -> dict:
+    """Ранг A–D, причина, причина скрытия и строка для карточки — одна функция для всего бота.
+
+    Используется в /list, /city, уведомлениях и /stats. Возвращает
+    {"rank", "reason", "hide", "group", "line", "bonus"}; hide: None / level / strict / unknown.
+    """
+    ulv = s.get("de_level") or "B2"
+    user = _idx(ulv)
+    state = job.get("fetch_state")
+    summ = job_summary(job)
+    facts = (summ or {}).get("f") or []
+    res = {"rank": "C", "group": C_NOT_LOADED, "reason": "", "hide": None, "line": "",
+           "bonus": _bonus(job), "state": state or "pending"}
+
+    def done(rank, group, reason, line):
+        res.update(rank=rank, group=group, reason=reason, line=line)
+        if rank == "D":
+            res["hide"] = "level"
+        elif s.get("strict") and user < _idx("C1") and any(
+                f.get("verbal") == "strong" and f["role"] in ("required", "unclear") for f in facts):
+            res["hide"] = "strict"
+        elif s.get("hide_unknown") and state == "ok" and summ and summ.get("cov") == "full" \
+                and not summ.get("req") and summ.get("st") != "conflict":
+            res["hide"] = "unknown"
+        return res
+
+    if state is None or (state == "ok" and not summ):
+        return done("C", C_NOT_LOADED, "Требования ещё проверяются", "🇩🇪 ⏳ Проверяем требования")
+    if state != "ok" or summ.get("cov") != "full":
+        title = [f for f in facts if f.get("level") and f.get("src") == "t"]
+        if title:
+            return done("C", C_FOUND, "Уровень есть только в заголовке, описание недоступно — проверь вручную",
+                        f"🇩🇪 {title[0].get('raw') or title[0]['level']} в заголовке · описание недоступно")
+        if state == "error":
+            return done("C", C_NOT_LOADED, "Описание не загрузилось — бот повторит попытку",
+                        "🇩🇪 Описание не загрузилось · повторим позже")
+        if state == "failed":
+            return done("C", C_NOT_LOADED, "Описание так и не загрузилось — проверь вручную",
+                        "🇩🇪 Описание не загрузилось · проверь вручную")
+        return done("C", C_NOT_LOADED, "В ответе Arbeitsagentur нет описания — проверь вручную",
+                    "🇩🇪 В ответе нет описания")
+
+    if summ.get("st") == "conflict":
+        cf = summ.get("cf") or "требования расходятся"
+        return done("C", C_FOUND, f"Требования противоречат друг другу ({cf}) — проверь",
+                    f"🇩🇪 Противоречие: {cf}")
+    line = german_line(facts)
+    verdicts = [v for f in facts if (v := _verdict(f, user, ulv))]
+    if verdicts:
+        rank, reason = max(verdicts, key=lambda v: RANKS.index(v[0]))
+        return done(rank, C_FOUND, reason, line)
+    if any(f["role"] == "not_required" and not f.get("level") for f in facts):
+        return done("A", C_FOUND, "Немецкий явно не требуется", line)
+    negated = [f for f in facts if f["role"] == "not_required" and f.get("level")]
+    if negated:
+        f = max(negated, key=lambda x: _idx(x["level"]))
+        if user >= _idx(f["level"]):
+            return done("A", C_FOUND, f"{f.get('raw') or f['level']} не обязателен — твоего {ulv} хватает", line)
+        return done("B", C_FOUND, f"{f.get('raw') or f['level']} не обязателен, точный минимум не указан", line)
+    preferred = [f for f in facts if f["role"] == "preferred"]
+    if preferred:
+        labels = [fact_label(f) for f in preferred if f.get("level")]
+        return done("B", C_FOUND, "Только пожелание" + (f": {', '.join(labels)} желательно" if labels else ""), line)
+    if any(f["role"] == "offer" for f in facts):
+        return done("C", C_EMPTY, "Упомянут только курс немецкого, требования в тексте нет — проверь", line)
+    return done("C", C_EMPTY, "Требование к немецкому в описании не найдено — проверь", line)
+
+
+def rank_line(a: dict) -> str:
+    return f"{RANK_EMOJI[a['rank']]} {a['rank']} · {a['reason']}"
+
+
+def other_filters(job: dict, s: dict) -> bool:
+    """Отрасль и Zeitarbeit — отдельные от немецкого фильтры, бонусов к рангу не дают."""
+    if s["branchen"] and (job.get("branchengruppe") or "") not in s["branchen"]:
+        return False
+    if s.get("no_zeitarbeit") and job.get("zeitarbeit"):
+        return False
+    return True
+
+
+def extra_badges(job: dict, s: dict | None = None, zeitarbeit: bool = False) -> list[str]:
+    badges = []
+    if job.get("positive") or job.get("fluechtlinge"):
+        badges.append("🤝 " + (job.get("positive") or "для беженцев"))
+    if zeitarbeit and job.get("zeitarbeit"):
+        badges.append("🏭 Zeitarbeit")
+    near = nearest_city(job, s["cities"]) if s else None
     if near:
         badges.append(f"📏 {near[1]:.0f} км от {near[0]['name']}")
-    return score, badges
-
-
-def requirement_badges(info: dict, user_level: str) -> list[str]:
-    """Значки требований для любой вакансии, без скрытия (для обзора города)."""
-    if not info:
-        return []
-    user = LEVELS.index(user_level)
-    kind, level, hint = info.get("de_kind") or "", info.get("de_level") or "", info.get("de_hint") or ""
-    if kind in ("exact", "hard"):
-        badges = [f"🇩🇪 {level} " + ("✅" if LEVELS.index(level) <= user else "❌ выше твоего")]
-    elif kind == "soft":
-        badges = [f"🇩🇪 «{hint}» " + ("✅" if user >= LEVELS.index("C1") else "⚠️")]
-    elif kind == "ok":
-        badges = [f"🇩🇪 «{hint}» " + ("✅" if user >= LEVELS.index("B2") else "⚠️")]
-    else:
-        badges = ["🇩🇪 не указан"]
-    if info.get("positive"):
-        badges.append("🤝 " + info["positive"])
-    if info.get("zeitarbeit"):
-        badges.append("🏭 Zeitarbeit")
     return badges
 
 
-def match_jobs(jobs: list[dict], s: dict) -> list[tuple[dict, int, list[str]]]:
-    """Подходящие вакансии: сначала по баллам, потом по дате публикации."""
-    result = []
+def sort_key(item) -> tuple:
+    a = item[1]
+    return RANKS.index(a["rank"]), (a["group"] if a["rank"] == "C" else 0), -a["bonus"]
+
+
+def _sorted(items: list) -> list:
+    """A→B→C→D; внутри C: найдено → прочитано без упоминания → не загружено;
+    потом бонусы, дата публикации (новые выше), refnr."""
+    items = sorted(items, key=lambda r: r[0].get("refnr") or "")
+    items.sort(key=lambda r: r[0].get("veroeffentlicht") or "", reverse=True)
+    items.sort(key=sort_key)
+    return items
+
+
+def classify(jobs: list[dict], s: dict) -> tuple[list, list]:
+    """(видимые, скрытые) — списки (вакансия, оценка, значки) после всех фильтров."""
+    visible, hidden = [], []
     for job in jobs:
-        if not prefilter(job, s):
+        if not prefilter(job, s) or not other_filters(job, s):
             continue
-        rated = evaluate(job, s)
-        if rated:
-            result.append((job, rated[0], rated[1]))
-    result.sort(key=lambda r: r[0].get("veroeffentlicht") or "", reverse=True)
-    result.sort(key=lambda r: r[1], reverse=True)
-    return result
+        a = assess(job, s)
+        (hidden if a["hide"] else visible).append((job, a, extra_badges(job, s)))
+    return _sorted(visible), _sorted(hidden)
+
+
+def match_jobs(jobs: list[dict], s: dict) -> list[tuple[dict, dict, list[str]]]:
+    """Подходящие вакансии, по подходящести: A → B → C, без скрытых."""
+    return classify(jobs, s)[0]
+
+
+def evaluate(job: dict, s: dict) -> tuple[dict, list[str]] | None:
+    """Оценка одной вакансии: None — отфильтрована или скрыта, иначе (оценка, значки)."""
+    if not other_filters(job, s):
+        return None
+    a = assess(job, s)
+    return None if a["hide"] else (a, extra_badges(job, s))
+
+
+def requirement_badges(job: dict, s: dict) -> tuple[dict, list[str]]:
+    """Оценка без скрытия (обзор города показывает все ранги, включая D)."""
+    return assess(job, s), extra_badges(job, None, zeitarbeit=True)
+
+
+def language_stats(jobs: list[dict], s: dict) -> dict:
+    """Счётчики для /stats по вакансиям под фильтры пользователя."""
+    c = {k: 0 for k in ("base", "pending", "unavailable", "no_mention", "verbal", "cefr",
+                        "conflict", "visible", "A", "B", "C", "D", "hidden_level",
+                        "hidden_strict", "hidden_unknown")}
+    for job in jobs:
+        if not prefilter(job, s) or not other_filters(job, s):
+            continue
+        c["base"] += 1
+        state, summ = job.get("fetch_state"), job_summary(job)
+        if state is None or (state == "ok" and not summ):
+            c["pending"] += 1
+        elif state != "ok" or summ.get("cov") != "full":
+            c["unavailable"] += 1
+        else:
+            facts = summ.get("f") or []
+            if summ.get("st") == "conflict":
+                c["conflict"] += 1
+            if not summ.get("req"):
+                c["no_mention"] += 1
+            if any(f.get("verbal") and f["role"] in ("required", "unclear", "preferred") for f in facts):
+                c["verbal"] += 1
+            if any(f.get("level") and f["role"] not in ("offer", "note") for f in facts):
+                c["cefr"] += 1
+        a = assess(job, s)
+        c[a["rank"]] += 1
+        if a["hide"]:
+            c[f"hidden_{a['hide']}"] += 1
+        else:
+            c["visible"] += 1
+    return c

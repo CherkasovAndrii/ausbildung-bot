@@ -1,8 +1,9 @@
 # Ausbildung-Bot
 
 Ein Telegram-Bot, der Ausbildungsplätze aus der Jobsuche-API der Bundesagentur für Arbeit
-abruft, neue Angebote meldet und Stellen herausfiltert, deren Deutschanforderungen über dem
-eigenen Sprachniveau liegen.
+abruft, neue Angebote meldet und zu jeder Stelle zeigt, welches Deutsch verlangt wird, ab wann
+und woher der Bot das weiß. Stellen, die verbindlich ein höheres Niveau als das eigene
+verlangen, werden ausgeblendet, bleiben aber in einer eigenen Liste abrufbar.
 
 Entstanden als persönliches Projekt für die eigene Ausbildungssuche (Fachinformatiker/in,
 Kaufmann/-frau für Digitalisierungsmanagement). Der Bot läuft dauerhaft auf Railway und wird
@@ -26,28 +27,61 @@ direkt aus diesem Repository deployt.
 - **Ausbildungsvergütung**: Ist sie in der Anzeige angegeben, zeigt die Stellenkarte die
   Vergütung im ersten Ausbildungsjahr.
 - **Bewertung nach Anforderungen**: Der Bot lädt die Stellenbeschreibung jeder passenden
-  Stelle und wertet die Deutschanforderungen aus (siehe unten). Stellen über dem eigenen
-  Niveau werden ausgeblendet, die übrigen nach Eignung sortiert.
+  Stelle, wertet Titel und Beschreibung aus und vergibt einen Rang A–D für das eigene
+  Sprachniveau (siehe unten). Unter jeder Liste erklärt „❔ N“, warum eine Stelle diesen
+  Rang hat — mit dem Originalsatz aus der Anzeige und seiner Quelle.
 - **Historie**: Jede Stelle wird mit erstem und letztem Sichtungsdatum gespeichert, daraus
   ergeben sich Statistiken wie die durchschnittliche Laufzeit von Angeboten (`/stats`).
 
 ## Erkennung der Deutschanforderungen
 
-Die Beschreibungen sind Freitext. `matching.py` sucht darin nach Sprachniveaus und typischen
-Formulierungen und ordnet sie der richtigen Sprache zu (ein „B2“ nach „Englisch“ zählt nicht
-als Deutschanforderung):
+Die Beschreibungen sind Freitext. `german.py` ist eine reine Funktion (ohne Telegram, Netz,
+Datenbank und ohne das Niveau des Nutzers): Sie liest Titel und Beschreibung und liefert
+**Fakten mit Belegzitat** — Sprache, Niveau, Rolle (verpflichtend, ausreichend, erwünscht,
+nicht erforderlich, Kursangebot), Zeitpunkt (bei Bewerbung / bis Ausbildungsbeginn),
+mündlich/schriftlich, Bedingungen, Alternativen („Deutsch C1 oder Englisch B2“) und
+Zertifikatshinweise.
 
-| Formulierung in der Anzeige | Ergebnis bei eigenem Niveau B2 |
-|---|---|
-| „Deutschkenntnisse auf B2-Niveau“, „mindestens B2, idealerweise C1“ | passt ✅ |
-| „Deutsch C1 erforderlich“, „verhandlungssicher“ | ausgeblendet |
-| „Deutsch als Muttersprache“ | ausgeblendet (C2) |
-| „sehr gute / fließende Deutschkenntnisse“ | angezeigt mit Hinweis ⚠️, im strengen Modus ausgeblendet |
-| „gute Deutschkenntnisse“ | passt ✅ |
-| keine Angabe | angezeigt als „nicht angegeben“ |
+- HTML, Entitäten, geschützte Leerzeichen, weiche Trennstriche und Gedankenstriche werden
+  normalisiert; Absätze, Listenpunkte und Tabellenzellen bleiben als Grenzen erhalten, damit
+  „Englisch“ aus dem Nachbarpunkt kein Niveau „stiehlt“.
+- Eine direkte Zuordnung („Deutsch: B2“, „B2-Deutschkenntnisse“) schlägt bloße Nähe.
+  „jeweils“, gemeinsame Zusätze und „oder“ werden berücksichtigt.
+- Führerscheinklassen, Gebäudenummern, „B2B“, Firmennamen und Schulnoten („gute Note in
+  Deutsch“) gelten nicht als Sprachniveau.
+- Spannen und Zusätze bleiben wörtlich erhalten („B1–B2“, „B2.1 / B2+“).
+- Formulierungen ohne GER-Niveau („sehr gute Deutschkenntnisse“, „verhandlungssicher“,
+  „Muttersprache“) erhalten **kein** künstliches C1/C2, sondern bleiben Wortlaut.
+- Widersprüche zwischen Titel und Beschreibung werden mit beiden Zitaten gemeldet.
+
+`matching.assess()` vergleicht diese Fakten mit dem eingestellten Niveau (A1–C2). Der Rang
+bewertet nur die sprachliche Passung, nicht die Chancen auf den Platz:
+
+| Rang | Bedeutung | Beispiel bei Niveau B2 |
+|---|---|---|
+| 🟢 A | verbindliches Mindestniveau erfüllt oder Deutsch ausdrücklich nicht nötig | „Deutsch mindestens B2, idealerweise C1“ |
+| 🔵 B | nur Wunsch oder übliche Formulierung ohne Niveau | „Deutsch C1 wäre von Vorteil“, „Deutschkenntnisse in Wort und Schrift“ |
+| 🟡 C | bitte prüfen: keine Daten, Widerspruch, starke Formulierung, Bedingung, Alternative, späteres höheres Niveau | „sehr gute Deutschkenntnisse“, „Deutsch C1 oder Englisch B2“ |
+| 🔴 D | verbindlich, bedingungslos, jetzt geltend und höher als das eigene Niveau | „Deutsch C1 erforderlich“ |
+
+Normale Liste und Benachrichtigungen blenden nur D aus; diese Stellen stehen unter
+„🔴 Выше моего уровня“. `/city` zeigt alle Ränge. Sortierung „nach Eignung“: A → B → C → D,
+innerhalb von C erst gefundene Anforderungen, dann „gelesen ohne Angabe“, dann „noch nicht
+geladen“; danach Boni (Sprachkurs, internationale Bewerber, frische Anzeige), Datum, refnr.
+
+**Bewusste Änderung gegenüber früher:** „verhandlungssicher“ und „Muttersprache“ wurden
+früher als C1/C2 gewertet und ausgeblendet. Jetzt sind starke Formulierungen ohne Niveau
+standardmäßig sichtbar (Rang C). Die Einstellung „sehr gute / fließend ausblenden“ blendet sie
+wie bisher aus, wenn das eigene Niveau unter C1 liegt. „Ohne Angabe ausblenden“ wirkt nur auf
+erfolgreich gelesene Beschreibungen ohne jede Deutschanforderung — nie auf Ladefehler.
+
+Ladezustand und Textinhalt werden getrennt geführt (`fetch_state`: noch nicht geladen, ok,
+Antwort ohne Text, vorübergehender Fehler, endgültig fehlgeschlagen). Ein Ladefehler wird nie
+als „keine Anforderung“ angezeigt; vorübergehende Fehler werden mit Pausen wiederholt, danach
+erscheint „manuell prüfen“.
 
 Hinweise wie „Sprachkurs“, „Deutschkurs“ oder „internationale Bewerber“ werden erkannt und
-verbessern die Sortierung.
+verbessern die Sortierung, senken aber nie die verlangte Schwelle.
 
 ## Zugriffsschutz
 
@@ -72,9 +106,10 @@ Der Bot ist nicht öffentlich: Nutzen dürfen ihn nur Personen auf einer Whiteli
 | `/city` | Alle Ausbildungsplätze in einer Stadt nach Berufsfeldern, Berufen und Unternehmen |
 | `/settings` | Suchfilter einstellen |
 | `/check` | Sofort nach neuen Stellen suchen |
-| `/stats` | Statistik: aktive Stellen, wegen Deutschanforderungen ausgeblendete, Top-Orte und -Arbeitgeber |
+| `/stats` | Statistik: Ladezustand, Art der Deutschangabe, Ränge, Ausblendungen je Grund, Top-Orte und -Arbeitgeber |
 | `/stop` | Abo beenden |
 | `/users`, `/invite`, `/allow`, `/deny` | Zugriffsverwaltung (nur Inhaber) |
+| `/diag <refnr>` | Diagnose der Auswertung einer Stelle aus der Datenbank (nur Inhaber) |
 
 ## Architektur
 
@@ -82,10 +117,12 @@ Der Bot ist nicht öffentlich: Nutzen dürfen ihn nur Personen auf einer Whiteli
 |---|---|
 | `bot.py` | Telegram-Oberfläche, Zugriffsschutz, Zeitplanung, Benachrichtigungen |
 | `explore.py` | Stadtübersicht: Abfrage nach Ort, Gruppierung, Zwischenspeicher |
-| `ui.py` | Gemeinsame Darstellung (Buttons, Stellenkarte) |
+| `ui.py` | Gemeinsame Darstellung (Buttons, Stellenkarte, „Warum dieser Rang?“) |
 | `api.py` | Anfragen an die Jobsuche-API (Suche, Stellendetails) und Geokodierung von Städten |
-| `matching.py` | Filter, Auswertung der Deutschanforderungen, Bewertung und Sortierung |
-| `db.py` | SQLite: Stellen, Nutzer mit ihren Einstellungen, Einladungen, Benachrichtigungen |
+| `german.py` | Reine Auswertung der Deutschanforderungen: Fakten mit Belegzitaten |
+| `matching.py` | Filter, Rang A–D für das eigene Niveau, Sortierung, Statistik |
+| `db.py` | SQLite: Stellen, Ladezustand und Auswertung, Nutzer, Einladungen, Benachrichtigungen, Migrationen |
+| `diagnose.py` | Lokale Diagnose per refnr, Fixture oder Text |
 | `config.py` | Konfiguration über Umgebungsvariablen |
 | `tests/` | Unit-Tests mit `pytest` |
 
@@ -95,8 +132,12 @@ Ablauf:
    und Duales Studium) für alle Berufe der Nutzer deutschlandweit ab und speichert sie in
    SQLite. Geografische und sonstige Filter werden lokal angewendet.
 2. Im Hintergrund lädt er die Stellenbeschreibungen in Paketen (`ENRICH_BATCH` alle
-   `ENRICH_INTERVAL_MIN` Minuten), neue Stellen zuerst, und wertet die Anforderungen aus.
-3. Neue Stellen, die zu den Filtern eines Nutzers passen, werden ihm als Liste geschickt.
+   `ENRICH_INTERVAL_MIN` Minuten): neue Stellen zuerst, dann Wiederholungen nach Fehlern,
+   zuletzt die Auffrischung länger bekannter Stellen (`REFRESH_DAYS`). Ein fehlgeschlagenes
+   Auffrischen überschreibt nie die letzte gute Auswertung.
+3. Neue Stellen, die zu den Filtern eines Nutzers passen, werden ihm als Liste geschickt —
+   erst wenn ihre Beschreibung geladen ist (oder alle Versuche erschöpft sind), und als
+   gesendet markiert erst nach erfolgreicher Zustellung.
 
 Die Stadtübersicht fragt die API live nach Ort und Umkreis ab, ohne Berufsfilter. Die
 Berufsfelder stammen aus den Facetten der API-Antwort, Berufe und Unternehmen werden aus den
@@ -107,6 +148,33 @@ Die API liefert je nach Endpunkt unterschiedliche Formate (v4 und v6). `api.py` 
 bekannten Endpunkte der Reihe nach durch, merkt sich den funktionierenden und normalisiert
 beide Formate. Datenbankänderungen laufen über versionierte Migrationen beim Start, sodass
 Updates die bestehenden Daten und Einstellungen erhalten.
+
+### Migration auf Schema 6
+
+Beim ersten Start legt der Bot neben der Datenbank eine Sicherung an
+(`jobs.db.bak-schema5-<Datum>`). Bereits gespeicherte Beschreibungen werden lokal und in
+kleinen, wiederaufnehmbaren Paketen neu ausgewertet (ohne Netzabfragen); frühere künstliche
+C1/C2-Werte gelten nicht als bestätigt. Leere Beschreibungen kommen in eine begrenzte
+Wiederholungsschlange. Erstsichtung, letzte Sichtung, Abos und Benachrichtigungshistorie
+bleiben unverändert, und alte Stellen werden nicht erneut gemeldet. Eine neue Parser-Version
+(`german.PARSER_VERSION`) löst denselben lokalen Neuauswertungslauf aus.
+
+Rückweg: Den vorherigen Commit deployen. Die alte Version läuft mit der neuen Datenbank
+weiter (neue Spalten ignoriert sie, `details_status` wird weiter gepflegt); für Stellen, die
+erst nach der Migration ausgewertet wurden, zeigt sie dann allerdings „nicht angegeben“. Für
+den exakten Vorzustand die Sicherungsdatei auf dem Volume zurück nach `jobs.db` kopieren
+(bei gestopptem Dienst).
+
+### Diagnose
+
+```
+python diagnose.py --text "Deutsch mindestens B2, idealerweise C1" --level B1
+python diagnose.py --fixture detail.json        # Antwort von /jobdetails oder {"titel", "beschreibung"}
+python diagnose.py --refnr 10000-1234567890-S   # aus der lokalen Datenbank
+```
+
+Ausgegeben werden gewählte Felder, Ladezustand, Textstellen, Regel und Begründung — keine
+vollständigen API-Antworten, Tokens oder Kontaktdaten.
 
 ## Technologien
 
@@ -122,16 +190,24 @@ Updates die bestehenden Daten und Einstellungen erhalten.
 
 Die Tests decken die fachlich kritischen Teile ab:
 
-- **Erkennung der Deutschanforderungen**: parametrisierte Fälle mit echten Formulierungen aus
-  Stellenanzeigen, darunter Grenzfälle wie „Englischkenntnisse (B2) und gute
-  Deutschkenntnisse“, „B2B-Unternehmen in Deutschland“ oder „Deutsche Bahn“.
-- **Filter**: Bundesländer und Städte mit Umkreis, Unterscheidung „nur in der Stadt“
-  (z. B. Frankfurt am Main vs. Frankfurt (Oder)), Ausschlusswörter, Ausbildungsbeginn,
-  Duales Studium, Zeitarbeit, Sortierung.
-- **API-Daten**: Normalisierung des v6-Formats, Vergütungsangaben, Facetten,
-  Gruppierung der Stadtübersicht.
-- **Zugriffsschutz**: Whitelist, Schutz des Inhabers vor dem Entfernen, Einmal-Einladungen
-  inklusive Ablauf.
+- **28 Kontrollfälle** (`tests/test_german.py`): Fakten, Kurzanzeige und Sichtbarkeit,
+  z. B. Wunsch vs. Pflicht, Kursangebot, Spannen, Bedingungen, Alternativen, Führerschein
+  „Klasse C1“, Schulnoten, Widerspruch Titel/Beschreibung. Jedes erkannte Niveau muss durch
+  ein Zitat belegt sein.
+- **Laden der Details** (`tests/test_fetch.py`, gemockte API): vier mögliche Felder, leeres
+  erstes Feld, Antwort nur mit Vergütung, Fehler und Wiederholung, keine „nicht angegeben“
+  bei Ladefehlern.
+- **Migration** (`tests/test_storage.py`): Datenbank im alten Schema, doppelte Migration,
+  unterbrochene Neuauswertung, keine Netzabfragen für vorhandene Texte, Titeländerung,
+  keine Benachrichtigungsflut.
+- **Ende-zu-Ende** (`tests/test_e2e.py`): zwei Nutzer mit B1/C1 und verlangtem B2 → D/A
+  gleichermaßen in `/list`, `/city`, `/stats` und Benachrichtigungen; „Warum dieser Rang?“
+  mit Rückkehr auf dieselbe Seite; Telegram-Fehler mit Wiederholung; Nachrichtenlänge und
+  Größe der Button-Daten.
+- **Filter, API-Daten, Zugriffsschutz** wie bisher.
+
+Alle Beispieltexte sind synthetisch; die Tests prüfen das Verhalten der Regeln, nicht die
+Trefferquote auf echten Anzeigen.
 
 ```
 pip install -r requirements-dev.txt
@@ -157,6 +233,8 @@ Wichtige Umgebungsvariablen (vollständig in `.env.example`):
 | `SEARCH_TERMS` | Standardberufe für neue Nutzer, getrennt durch `;` |
 | `CHECK_INTERVAL_HOURS` | Abstand zwischen den Abrufen in Stunden (Standard: 6) |
 | `ENRICH_BATCH`, `ENRICH_INTERVAL_MIN` | Paketgröße und Intervall für Stellenbeschreibungen |
+| `FETCH_RETRY_MIN` | Pausen zwischen Wiederholungen nach Ladefehlern in Minuten (Standard: `10;30;120`) |
+| `REFRESH_DAYS` | Nach wie vielen Tagen bekannte Beschreibungen aufgefrischt werden (Standard: 14) |
 
 ## Deployment auf Railway
 

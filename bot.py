@@ -1,8 +1,9 @@
 """Telegram-бот: вакансии Ausbildung из Jobsuche API Bundesagentur für Arbeit.
 
 Фильтры настраиваются прямо в боте (/settings), вакансии показываются списком
-с листанием, а по описанию каждой вакансии бот определяет требования к немецкому
-и скрывает те, где нужен уровень выше твоего.
+с листанием. По заголовку и описанию каждой вакансии бот находит требования к немецкому
+(с цитатами) и ставит ранг A–D относительно уровня из настроек; D (обязательный
+уровень выше твоего) скрыт и виден отдельно в «Выше моего уровня».
 
 Запуск: python bot.py   (переменные окружения — см. .env.example)
 """
@@ -24,7 +25,7 @@ from telegram import (
     Update,
 )
 from telegram.constants import ParseMode
-from telegram.error import Forbidden, TelegramError
+from telegram.error import BadRequest, Forbidden, TelegramError
 from telegram.ext import (
     Application,
     ApplicationHandlerStop,
@@ -39,8 +40,10 @@ from telegram.ext import (
 
 import api
 import db
+import diagnose
 import explore
 import matching
+import ui
 from ui import B, de_date, edit, esc, format_item
 from config import (
     BOT_TOKEN,
@@ -48,7 +51,9 @@ from config import (
     DEFAULT_TERMS,
     ENRICH_BATCH,
     ENRICH_INTERVAL_MIN,
+    NOTIFY_MAX_AGE_DAYS,
     OWNER_IDS,
+    REPARSE_BATCH,
 )
 
 logging.basicConfig(format="%(asctime)s %(levelname)s %(message)s", level=logging.INFO)
@@ -56,6 +61,7 @@ logging.getLogger("httpx").setLevel(logging.WARNING)
 log = logging.getLogger("ausbildung-bot")
 
 LOCK = asyncio.Lock()       # одна операция с API за раз
+NOTIFY_LOCK = asyncio.Lock()  # одна рассылка за раз — без дублей
 PAGE_SIZE = 5
 MAX_TERMS = 10
 
@@ -298,25 +304,36 @@ async def fetch_and_store(http: httpx.AsyncClient, terms: list[str]) -> tuple[in
 
 
 def jobs_needing_details(limit: int, only: set[str] | None = None) -> list[str]:
-    """Вакансии без описания, которые подходят хоть одному подписчику по базовым фильтрам."""
+    """Кому (пере)загрузить описание — только вакансиям, подходящим хоть одному подписчику.
+
+    Очередь: новые → повторы после временных ошибок → остальные не загруженные →
+    повтор пустых ответов → плановое обновление давно прочитанных.
+    """
     chats = db.get_chats()
     if not chats:
         return []
-    retry_before = (datetime.now() - timedelta(days=1)).strftime(db.FMT)
     todo = [
-        j for j in db.active_jobs()
-        if (only is None or j["refnr"] in only)
-        and (j["details_status"] is None
-             or (j["details_status"] == "fail" and (j["details_at"] or "") < retry_before))
-        and any(matching.prefilter(j, c["settings"]) for c in chats)
+        j for j in db.fetch_queue(db.now_str())
+        if (only is None or j["refnr"] in only) and any(matching.prefilter(j, c["settings"]) for c in chats)
     ]
+
+    def priority(j: dict) -> int:
+        state = j["fetch_state"]
+        if state is None:
+            return 2 if j["is_initial"] else 0
+        return {"error": 1, "empty": 3}.get(state, 4)
+
     todo.sort(key=lambda j: j["veroeffentlicht"] or "", reverse=True)
-    todo.sort(key=lambda j: j["is_initial"])  # сначала новые
+    todo.sort(key=priority)
     return [j["refnr"] for j in todo[:limit]]
 
 
 async def enrich(http: httpx.AsyncClient, refnrs: list[str]) -> int:
-    """Загружает описания вакансий и разбирает требования. Возвращает число успешных."""
+    """Загружает описания и разбирает требования. Возвращает число успешных ответов.
+
+    Временные ошибки не превращаются в «требование не найдено»: вакансия получает
+    состояние error и повтор по расписанию, после исчерпания попыток — failed.
+    """
     pause = db.get_meta("details_pause_until") or ""
     if pause > db.now_str():
         return 0
@@ -325,11 +342,12 @@ async def enrich(http: httpx.AsyncClient, refnrs: list[str]) -> int:
         now = db.now_str()
         try:
             info = await api.fetch_details(http, refnr)
+            error = "" if info else "HTTP 403/404"
         except httpx.HTTPError as err:
-            log.warning("Детали %s: %s", refnr, err)
-            info = None
+            info, error = None, type(err).__name__
         if info is None:
-            db.save_details(refnr, None, "fail", now)
+            state = db.save_fetch_error(refnr, now, error)
+            log.warning("Описание %s не загрузилось (%s) -> %s", refnr, error, state)
             fails_in_row += 1
             if fails_in_row >= 15:
                 until = (datetime.now() + timedelta(hours=6)).strftime(db.FMT)
@@ -337,8 +355,8 @@ async def enrich(http: httpx.AsyncClient, refnrs: list[str]) -> int:
                 log.error("Описания вакансий недоступны (15 ошибок подряд), пауза до %s", until)
                 break
         else:
-            info.update(matching.parse_requirements(info["beschreibung"]))
-            db.save_details(refnr, info, "ok", now)
+            db.save_fetch_result(refnr, info, now)
+            explore.forget(refnr)
             done += 1
             fails_in_row = 0
         await asyncio.sleep(0.3)
@@ -347,6 +365,7 @@ async def enrich(http: httpx.AsyncClient, refnrs: list[str]) -> int:
 
 async def run_check(bot) -> str:
     """Проверка: загрузка вакансий, описания для новых, уведомления."""
+    fresh: set[str] = set()
     async with LOCK:
         terms = all_terms()
         async with api.client() as http:
@@ -357,7 +376,6 @@ async def run_check(bot) -> str:
             if fresh:
                 todo = jobs_needing_details(len(fresh), only=fresh)
                 await enrich(http, todo)
-                db.mark_details_failed(list(fresh), db.now_str())  # чтобы не ждать их вечно
     sent = await notify_all(bot)
     summary = f"Найдено в API: {found}, новых: {len(fresh)}, отправлено уведомлений: {sent}."
     if errors:
@@ -366,39 +384,59 @@ async def run_check(bot) -> str:
     return summary
 
 
+SETTLED = ("ok", "empty", "failed")  # с этими состояниями решение о вакансии окончательное
+
+
 async def notify_all(bot) -> int:
-    """Каждому подписчику — одно сообщение со списком новых подходящих вакансий."""
-    jobs = db.active_jobs()
-    total = 0
-    for chat in db.get_chats():
-        chat_id, s = chat["chat_id"], chat["settings"]
-        if not s["notify"]:
-            continue
-        seen = db.notified_set(chat_id)
-        candidates = [
-            j for j in jobs
-            if not j["is_initial"] and j["first_seen"] >= chat["notify_since"]
-            and j["details_status"] is not None and j["refnr"] not in seen
-        ]
-        if not candidates:
-            continue
-        matched = matching.match_jobs(candidates, s)
-        matched_ids = {j["refnr"] for j, _, _ in matched}
-        # неподходящие тоже помечаем, чтобы не рассматривать их повторно
-        db.mark_notified(chat_id, [j["refnr"] for j in candidates if j["refnr"] not in matched_ids], 0)
-        if not matched:
-            continue
-        batch = int(time.time())
-        db.mark_notified(chat_id, list(matched_ids), batch)
-        text, kb = render_list(matched, s, f"n{batch}", f"🆕 Новых подходящих вакансий: {len(matched)}")
-        try:
-            await bot.send_message(chat_id, text, reply_markup=kb)
+    """Каждому подписчику — одно сообщение со списком новых подходящих вакансий.
+
+    • Вакансии, чьё описание ещё не загружено или упало с временной ошибкой, ждут
+      (их не помечаем); после исчерпания попыток приходят один раз с рангом C.
+    • Отправленными помечаются только после успешной отправки в Telegram; при ошибке
+      сети — повтор в следующий раз. Рассылки не идут параллельно.
+    • Вакансии старше недели не присылаются (после миграции — никакого «архива»).
+    """
+    async with NOTIFY_LOCK:
+        jobs = db.active_jobs()
+        oldest = (datetime.now() - timedelta(days=NOTIFY_MAX_AGE_DAYS)).strftime(db.FMT)
+        total = 0
+        for chat in db.get_chats():
+            chat_id, s = chat["chat_id"], chat["settings"]
+            if not s["notify"]:
+                continue
+            seen = db.notified_set(chat_id)
+            ready = [
+                j for j in jobs
+                if not j["is_initial"] and j["first_seen"] >= chat["notify_since"]
+                and j["first_seen"] >= oldest and j["refnr"] not in seen
+                and j["fetch_state"] in SETTLED and not (j["fetch_state"] == "ok" and not j["de_summary"])
+            ]
+            if not ready:
+                continue
+            matched = matching.match_jobs(ready, s)
+            matched_ids = [j["refnr"] for j, _, _ in matched]
+            # окончательно неподходящие — чтобы не рассматривать их снова
+            db.mark_notified(chat_id, [j["refnr"] for j in ready if j["refnr"] not in set(matched_ids)], 0)
+            if not matched:
+                continue
+            batch = int(time.time())
+            text, kb = render_list(matched, s, f"n{batch}", f"🆕 Новых подходящих вакансий: {len(matched)}")
+            try:
+                await bot.send_message(chat_id, text, reply_markup=kb)
+            except Forbidden:
+                db.remove_chat(chat_id)
+                continue
+            except BadRequest as err:
+                # сообщение отвергнуто как есть — повтор не поможет, не зацикливаемся
+                log.error("Telegram отклонил уведомление для %s: %s", chat_id, err)
+                db.mark_notified(chat_id, matched_ids, batch)
+                continue
+            except TelegramError as err:
+                log.warning("Не удалось отправить в %s: %s — повторю в следующий раз", chat_id, err)
+                continue
+            db.mark_notified(chat_id, matched_ids, batch)
             total += len(matched)
-        except Forbidden:
-            db.remove_chat(chat_id)
-        except TelegramError as err:
-            log.warning("Не удалось отправить в %s: %s", chat_id, err)
-    return total
+        return total
 
 
 async def scheduled_check(context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -412,17 +450,16 @@ async def scheduled_check(context: ContextTypes.DEFAULT_TYPE) -> None:
 
 
 async def scheduled_enrich(context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Фоном подтягивает описания уже известных вакансий."""
+    """Фоном подтягивает описания: повторы после ошибок, новые и плановое обновление."""
     if LOCK.locked():
         return
     try:
         async with LOCK:
             todo = jobs_needing_details(ENRICH_BATCH)
-            if not todo:
-                return
-            async with api.client() as http:
-                done = await enrich(http, todo)
-            log.info("Описания вакансий: загружено %s из %s", done, len(todo))
+            if todo:
+                async with api.client() as http:
+                    done = await enrich(http, todo)
+                log.info("Описания вакансий: загружено %s из %s", done, len(todo))
             if api.DETAIL_KEYS and not context.bot_data.get("keys_logged"):
                 context.bot_data["keys_logged"] = True
                 log.info("Поля в описаниях вакансий: %s", ", ".join(sorted(api.DETAIL_KEYS)))
@@ -431,10 +468,29 @@ async def scheduled_enrich(context: ContextTypes.DEFAULT_TYPE) -> None:
         log.exception("Ошибка загрузки описаний")
 
 
+async def scheduled_reparse(context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Локальный переразбор сохранённых описаний порциями (после миграции и смены парсера)."""
+    try:
+        done = 0
+        for _ in range(20):          # ~6000 строк за заход (≈1–2 мс на вакансию), с паузами
+            n = db.reparse_batch(REPARSE_BATCH)
+            done += n
+            if n < REPARSE_BATCH:
+                break
+            await asyncio.sleep(0.05)
+        if done:
+            left = db.reparse_pending()
+            log.info("Переразбор описаний: %s, осталось %s", done, left)
+            if not left:
+                await notify_all(context.bot)
+    except Exception:
+        log.exception("Ошибка переразбора описаний")
+
+
 # ================================================================= список
 
 
-SORTS = {"s": ("⭐ Лучшие", "Сначала самые подходящие"),
+SORTS = {"s": ("⭐ Подходящие", "По подходящести: 🟢A → 🔵B → 🟡C"),
          "d": ("📏 Ближе", "Сначала ближайшие"),
          "n": ("🆕 Новые", "Сначала новые")}
 
@@ -482,10 +538,10 @@ def apply_view(matched: list, s: dict, flt: str, sort: str, ort_opts: list[str])
 
 
 def render_list(matched: list, s: dict, kind: str, title: str, flt: str = "", sort: str = "s",
-                page: int = 0, ort_opts: list[str] | None = None):
-    """Страница списка вакансий: фильтр по городам, сортировка, листание.
+                page: int = 0, ort_opts: list[str] | None = None, hidden_level: int = 0):
+    """Страница списка вакансий: фильтр по городам, сортировка, листание, «почему такой ранг».
 
-    kind: a — все подходящие, n<batch> — пачка новых из уведомления.
+    kind: a — все подходящие, n<batch> — пачка новых из уведомления, h — выше моего уровня (D).
     """
     if sort not in SORTS or (sort == "d" and not s["cities"]):
         sort = "s"
@@ -499,8 +555,14 @@ def render_list(matched: list, s: dict, kind: str, title: str, flt: str = "", so
         page = max(0, min(page, pages - 1))
         start = page * PAGE_SIZE
         chunk = matched[start:start + PAGE_SIZE]
-        parts = [f"{header}\n<i>{SORTS[sort][1]} · {start + 1}–{start + len(chunk)} из {len(matched)}</i>"]
-        parts += [format_item(start + i + 1, job, badges) for i, (job, _, badges) in enumerate(chunk)]
+        head = [f"{header}\n<i>{SORTS[sort][1]} · {start + 1}–{start + len(chunk)} из {len(matched)}</i>"]
+        if kind == "h":
+            head.append("<i>Здесь вакансии, где обязательный уровень немецкого выше твоего (ранг 🔴 D). "
+                        "В обычном списке и уведомлениях их нет.</i>")
+        cards = [(start + i + 1, item) for i, item in enumerate(chunk)]
+        text = ui.join_cards(head, cards, lambda c, compact: format_item(c[0], c[1][0], c[1][2], c[1][1], compact))
+        text += "\n\n<i>❔ N — почему у вакансии такой ранг</i>"
+        rows += ui.rank_buttons([(n, item[0]["refnr"]) for n, item in cards], pg(kind, flt, sort, page))
         nav = []
         if page > 0:
             nav.append(B("◀️", pg(kind, flt, sort, page - 1)))
@@ -515,9 +577,13 @@ def render_list(matched: list, s: dict, kind: str, title: str, flt: str = "", so
             if jump:
                 rows.append(jump)
     else:
-        hint = ("В этом городе подходящих вакансий нет — выбери другой или увеличь радиус."
-                if label else "Ничего не подходит. Попробуй ослабить фильтры в настройках.")
-        parts = [f"{header}\n\n{hint}"]
+        if kind == "h":
+            hint = "Вакансий с обязательным уровнем выше твоего нет."
+        elif label:
+            hint = "В этом городе подходящих вакансий нет — выбери другой или увеличь радиус."
+        else:
+            hint = "Ничего не подходит. Попробуй ослабить фильтры в настройках."
+        text = f"{header}\n\n{hint}"
 
     # города из настроек — быстрый фильтр
     if s["cities"]:
@@ -534,28 +600,51 @@ def render_list(matched: list, s: dict, kind: str, title: str, flt: str = "", so
         ])
     rows.append([B(check(sort == key) + name, pg(kind, flt, key, 0))
                  for key, (name, _) in SORTS.items() if key != "d" or s["cities"]])
-    rows.append([B("🗺 По городам", f"oc:{kind}"), B("⚙️ Настройки", "st:main")])
-    return "\n\n".join(parts), InlineKeyboardMarkup(rows)
+    if kind == "h":
+        rows.append([B("⬅️ К подходящим", pg("a", "", "s", 0)), B("⚙️ Настройки", "st:de")])
+    else:
+        if hidden_level:
+            rows.append([B(f"🔴 Выше моего уровня ({hidden_level})", pg("h", "", "s", 0))])
+        rows.append([B("🗺 По городам", f"oc:{kind}"), B("⚙️ Настройки", "st:main")])
+    return text, InlineKeyboardMarkup(rows)
 
 
-def base_matches(chat_id: int, kind: str, s: dict) -> tuple[list, str]:
+def base_matches(chat_id: int, kind: str, s: dict) -> tuple[list, str, int]:
+    """(вакансии для показа, заголовок, сколько скрыто как «выше моего уровня»)."""
     if kind.startswith("n") and kind[1:].isdigit():
         jobs = db.jobs_by_refnrs(db.batch_refnrs(chat_id, int(kind[1:])))
-        return matching.match_jobs(jobs, s), "🆕 Новые вакансии"
-    return matching.match_jobs(db.active_jobs(), s), "📋 Подходящие вакансии"
+        return matching.match_jobs(jobs, s), "🆕 Новые вакансии", 0
+    visible, hidden = matching.classify(db.active_jobs(), s)
+    above = [x for x in hidden if x[1]["hide"] == "level"]
+    if kind == "h":
+        return above, "🔴 Выше моего уровня", 0
+    return visible, "📋 Подходящие вакансии", len(above)
 
 
 def list_for(chat_id: int, kind: str, page: int = 0, flt: str = "", sort: str = "s", context=None):
     s = db.get_settings(chat_id)
-    matched, title = base_matches(chat_id, kind, s)
+    matched, title, above = base_matches(chat_id, kind, s)
     ort_opts = context.chat_data.get("ort_opts", []) if context else []
-    return render_list(matched, s, kind, title, flt, sort, page, ort_opts)
+    return render_list(matched, s, kind, title, flt, sort, page, ort_opts, above)
+
+
+def rank_view(chat_id: int, refnr: str | None, back: str):
+    """«Почему такой ранг?» для вакансии из базы."""
+    job = db.job_full(refnr) if refnr else None
+    if not job:
+        return ui.expired_view(back)
+    s = db.get_settings(chat_id)
+    try:
+        analysis = json.loads(job["de_facts"]) if job.get("de_facts") else None
+    except ValueError:
+        analysis = None
+    return ui.rank_details(job, matching.assess(job, s), analysis, s["de_level"], back)
 
 
 def cities_overview(chat_id: int, kind: str, context) -> tuple[str, InlineKeyboardMarkup]:
     """Экран «По городам»: сколько подходящих вакансий где, с кнопками перехода."""
     s = db.get_settings(chat_id)
-    matched, _ = base_matches(chat_id, kind, s)
+    matched, _, _ = base_matches(chat_id, kind, s)
     lines = ["🗺 <b>Вакансии по городам</b>", f"Всего подходит: {len(matched)}"]
     rows = []
     if s["cities"]:
@@ -598,9 +687,9 @@ def settings_text(s: dict) -> str:
     cities = [f"{c['name']} ({c['radius']} км)" for c in s["cities"]]
     de = s["de_level"]
     if s["strict"]:
-        de += ", строго"
+        de += ", «sehr gute» скрывать"
     if s["hide_unknown"]:
-        de += ", без уровня скрывать"
+        de += ", без упоминания скрывать"
     return "\n".join([
         f"🔎 <b>Профессии:</b> {esc(_short(s['terms'], '— (ничего не ищу)'))}",
         f"🗺 <b>Земли:</b> {esc(_short(s['laender'], 'все'))}",
@@ -666,17 +755,25 @@ def menu(section: str, chat_id: int, context: ContextTypes.DEFAULT_TYPE, s: dict
         return text, InlineKeyboardMarkup(rows + [back])
 
     if section == "de":
-        levels = [B(check(lv == s["de_level"]) + lv, f"de:{lv}") for lv in matching.LEVELS[1:]]
+        levels = [B(check(lv == s["de_level"]) + lv, f"de:{lv}") for lv in matching.LEVELS]
         rows = [
-            levels,
-            [B(check(s["strict"]) + "Скрывать «sehr gute / fließend»", "tg:strict")],
-            [B(check(s["hide_unknown"]) + "Скрывать, если уровень не указан", "tg:unk")],
+            levels[:3], levels[3:],
+            [B(check(s["strict"]) + "Скрывать «sehr gute / fließend» (если ниже C1)", "tg:strict")],
+            [B(check(s["hide_unknown"]) + "Скрывать вакансии без упоминания требований к немецкому", "tg:unk")],
         ]
-        text = ("🇩🇪 <b>Мой немецкий</b>\nБот читает описание каждой вакансии и скрывает те, где "
-                "требуют уровень выше твоего (например, C1 или «Muttersprache»).\n\n"
-                "• «sehr gute / fließende Deutschkenntnisse» — обычно это C1, но не всегда. "
-                "По умолчанию такие вакансии показываются с пометкой ⚠️.\n"
-                "• В большинстве объявлений уровень не указан, они помечены «не указан».")
+        text = ("🇩🇪 <b>Мой немецкий</b>\n"
+                "Бот читает заголовок и описание каждой вакансии и ставит ранг: насколько твой уровень "
+                "подходит под требования к немецкому (это не шансы получить место).\n"
+                "🟢 A — минимум выполнен или немецкий не нужен\n"
+                "🔵 B — только пожелание или уровень не указан («gute Deutschkenntnisse»)\n"
+                "🟡 C — нужно проверить: нет данных, противоречие, «sehr gute / fließend / "
+                "verhandlungssicher / Muttersprache», условие, альтернатива\n"
+                "🔴 D — обязательный уровень выше твоего: скрыты, их видно в «Выше моего уровня»\n\n"
+                "• Сильные формулировки без уровня теперь видны с рангом 🟡 C (раньше «Muttersprache» и "
+                "«verhandlungssicher» скрывались как C2/C1). Первая галочка скрывает их, если твой "
+                "уровень ниже C1.\n"
+                "• Вторая галочка скрывает только вакансии, где описание прочитано и о немецком ничего "
+                "нет. Если описание не загрузилось, вакансия не скрывается.")
         return text, InlineKeyboardMarkup(rows + [back])
 
     if section == "start":
@@ -719,6 +816,12 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     await query.answer()
     if data == "noop":
         return
+    if data.startswith("rk:"):
+        refnr, back = ui.parse_rank_cb(data)
+        if back.startswith("ex:"):
+            return await explore.on_rank(query, context, refnr, back)
+        text, kb = rank_view(chat_id, refnr, back)
+        return await edit(query, text, kb)
     if data.startswith("pg:"):
         parts = data[3:].split(":")
         if len(parts) == 2:  # кнопки из сообщений до обновления
@@ -937,7 +1040,9 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     s = db.get_settings(chat_id)
     text = (
         "Привет! Я ищу вакансии Ausbildung на сайте Bundesagentur für Arbeit, присылаю новые "
-        "и отсеиваю те, где требуют немецкий выше твоего уровня.\n\n"
+        "и для каждой показываю, какой немецкий нужен, когда и откуда я это взял. Ранг 🟢A–🔴D — "
+        "насколько твой уровень подходит; вакансии, где обязательно нужен уровень выше твоего, "
+        "скрыты.\n\n"
         f"{settings_text(s)}\n\n{HELP}"
     )
     kb = InlineKeyboardMarkup([[B("📋 Подходящие вакансии", "ls")], [B("🔭 Обзор города", "ex:pick")],
@@ -971,32 +1076,34 @@ async def cmd_check(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await update.message.reply_text(esc(summary), reply_markup=InlineKeyboardMarkup([[B("📋 Показать подходящие", "ls")]]))
 
 
-async def cmd_stats(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not db.get_meta("last_check"):
-        await update.message.reply_text("Статистики пока нет — сначала /check.")
-        return
+def stats_text(chat_id: int) -> str:
     st = db.stats()
-    s = db.get_settings(update.effective_chat.id)
+    s = db.get_settings(chat_id)
     jobs = db.active_jobs()
-    matched = matching.match_jobs(jobs, s)
-    base = [j for j in jobs if matching.prefilter(j, s)]
-    hidden_de = sum(1 for j in base if j["de_kind"] in ("exact", "hard")
-                    and matching.LEVELS.index(j["de_level"]) > matching.LEVELS.index(s["de_level"]))
+    ls = matching.language_stats(jobs, s)
     lines = [
         "<b>Статистика</b>",
         f"Всего в базе: {st['total']}, активных: {st['active']}",
         f"Новых за 7 дней: {st['week']}",
-        f"Описания загружены: {st['with_details']} из {st['active']}",
-        f"Уровень немецкого указан в {st['with_level']} описаниях",
+        f"Описания прочитаны: {st['with_details']} из {st['active']}, недоступны: {st['unavailable']}",
         "",
-        f"Под твои фильтры: {len(base)}, из них скрыто из-за немецкого: {hidden_de}",
-        f"Подходит: <b>{len(matched)}</b>",
+        f"<b>Под твои фильтры: {ls['base']}</b> (твой немецкий: {s['de_level']})",
+        f"⏳ Ещё проверяются: {ls['pending']}",
+        f"📭 Описание недоступно: {ls['unavailable']}",
+        f"🔍 Прочитано, о немецком ничего: {ls['no_mention']}",
+        f"💬 Требование словами, без уровня: {ls['verbal']}",
+        f"🎯 Указан уровень CEFR: {ls['cefr']}",
+        f"⚖️ Противоречия в тексте: {ls['conflict']}",
+        f"Ранги: 🟢 A {ls['A']} · 🔵 B {ls['B']} · 🟡 C {ls['C']} · 🔴 D {ls['D']}",
+        f"Скрыто: выше твоего уровня — {ls['hidden_level']}, «sehr gute» (галочка) — "
+        f"{ls['hidden_strict']}, без упоминания (галочка) — {ls['hidden_unknown']}",
+        f"Показывается: <b>{ls['visible']}</b>",
     ]
     if st["lifetime"] is not None:
         lines.append(f"Закрытые вакансии висели в среднем {st['lifetime']:.0f} дн.")
     cities: dict[str, int] = {}
     firms: dict[str, int] = {}
-    for job, _, _ in matched:
+    for job, _, _ in matching.match_jobs(jobs, s):
         if job["ort"]:
             cities[job["ort"]] = cities.get(job["ort"], 0) + 1
         if job["arbeitgeber"]:
@@ -1006,12 +1113,36 @@ async def cmd_stats(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if top:
             lines += ["", f"<b>{title} (подходящие):</b>"] + [f"• {esc(k)} — {v}" for k, v in top]
     lines += ["", f"Последняя проверка: {db.get_meta('last_check')}"]
-    await update.message.reply_text("\n".join(lines))
+    return "\n".join(lines)
+
+
+async def cmd_stats(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not db.get_meta("last_check"):
+        await update.message.reply_text("Статистики пока нет — сначала /check.")
+        return
+    await update.message.reply_text(stats_text(update.effective_chat.id))
+
+
+async def cmd_diag(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/diag <refnr> — разбор вакансии из базы (только владелец; без сети)."""
+    if not db.is_owner(update.effective_user.id):
+        await update.message.reply_text("Эта команда только для владельца.")
+        return
+    if not context.args:
+        await update.message.reply_text("Использование: <code>/diag 10000-1234567890-S</code>")
+        return
+    job = db.job_full(context.args[0].strip())
+    if not job:
+        await update.message.reply_text("Такой вакансии в базе нет.")
+        return
+    text = diagnose.report(job, db.get_settings(update.effective_chat.id))
+    await update.message.reply_text(f"<pre>{esc(text[:3800])}</pre>")
 
 
 OWNER_HELP = (
     "\n\n<b>Доступ (только для тебя как владельца):</b>\n"
     "/users — кто имеет доступ, убрать человека\n"
+    "/diag refnr — как бот разобрал требования вакансии\n"
     "/invite — одноразовая ссылка-приглашение на 24 часа\n"
     "/allow ID — добавить по Telegram ID\n"
     "/deny ID — убрать по Telegram ID"
@@ -1080,13 +1211,15 @@ def main() -> None:
     for name, handler in (
         ("start", cmd_start), ("list", cmd_list), ("last", cmd_list), ("settings", cmd_settings),
         ("check", cmd_check), ("stats", cmd_stats), ("help", cmd_help), ("stop", cmd_stop),
-        ("city", explore.cmd_city), ("users", cmd_users), ("invite", cmd_invite), ("allow", cmd_allow), ("deny", cmd_deny),
+        ("city", explore.cmd_city), ("users", cmd_users), ("invite", cmd_invite), ("allow", cmd_allow),
+        ("deny", cmd_deny), ("diag", cmd_diag),
     ):
         app.add_handler(CommandHandler(name, handler))
     app.add_handler(CallbackQueryHandler(on_callback))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
     app.job_queue.run_repeating(scheduled_check, interval=CHECK_INTERVAL_HOURS * 3600, first=10)
     app.job_queue.run_repeating(scheduled_enrich, interval=ENRICH_INTERVAL_MIN * 60, first=90)
+    app.job_queue.run_repeating(scheduled_reparse, interval=30, first=5)
     app.job_queue.run_once(explore.self_check, when=40)
     log.info("Бот запущен. Профессии: %s", "; ".join(all_terms()))
     # -1: при старте бесконечно повторять подключение к Telegram, а не падать

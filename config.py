@@ -31,6 +31,15 @@ MAX_PAGES = int(os.getenv("MAX_PAGES", "20"))            # страниц по 1
 ENRICH_BATCH = int(os.getenv("ENRICH_BATCH", "300"))     # описаний вакансий за один заход
 ENRICH_INTERVAL_MIN = float(os.getenv("ENRICH_INTERVAL_MIN", "10"))
 
+# Описание вакансии не загрузилось: повторы с паузами (минуты), потом «проверить вручную»
+FETCH_RETRY_MIN = [int(x) for x in _list("FETCH_RETRY_MIN", "10;30;120")]
+FETCH_MAX_ATTEMPTS = len(FETCH_RETRY_MIN) + 1
+EMPTY_MAX_ATTEMPTS = 2        # ответ без текста описания: ещё одна попытка через сутки
+EMPTY_RETRY_HOURS = 24
+REFRESH_DAYS = int(os.getenv("REFRESH_DAYS", "14"))   # перечитывать описания известных вакансий
+REPARSE_BATCH = 300           # локальный переразбор старых описаний за один заход
+NOTIFY_MAX_AGE_DAYS = 7       # не присылать в уведомлениях вакансии старше недели
+
 # Вакансия считается активной, если API отдавал её за последние две проверки
 ACTIVE_WINDOW_HOURS = CHECK_INTERVAL_HOURS * 2 + 1
 

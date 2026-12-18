@@ -8,6 +8,7 @@ import re
 
 import httpx
 
+import german
 from config import MAX_PAGES
 
 log = logging.getLogger("ausbildung-bot")
@@ -107,11 +108,13 @@ def region_name(value: str) -> str:
     return name.replace("Wuerttemberg", "Württemberg").replace("Thueringen", "Thüringen")
 
 
-def _sample(kind: str, data: dict, limit: int = 2500) -> None:
-    """Один раз за запуск пишет в лог образец ответа — чтобы видеть формат API."""
+def _sample(kind: str, data: dict) -> None:
+    """Один раз за запуск пишет в лог названия полей и их типы — без значений:
+    в ответах бывают контакты, целиком их не логируем."""
     if kind not in _logged_samples:
         _logged_samples.add(kind)
-        log.info("Образец %s: %s", kind, json.dumps(data, ensure_ascii=False)[:limit])
+        shape = {k: type(v).__name__ for k, v in data.items()} if isinstance(data, dict) else type(data).__name__
+        log.info("Поля %s: %s", kind, json.dumps(shape, ensure_ascii=False)[:2000])
 
 
 def normalize(item: dict, term: str) -> dict | None:
@@ -163,7 +166,7 @@ async def fetch_term(http: httpx.AsyncClient, term: str) -> list[dict]:
             raise ApiError("все эндпоинты поиска ответили 403/404")
         items = data.get("stellenangebote") or data.get("ergebnisliste") or []
         if data.get("facetten"):
-            _sample("фасетов поиска", {"facetten": data["facetten"]}, 4000)
+            _sample("фасетов поиска", data["facetten"])
         rows += [r for r in (normalize(i, term) for i in items) if r]
         total = int(data.get("maxErgebnisse") or 0)
         if len(items) < PAGE_SIZE or (total and page * PAGE_SIZE >= total):
@@ -213,27 +216,57 @@ def _euro(value) -> str:
 # ------------------------------------------------------------------ детали
 
 
-async def fetch_details(http: httpx.AsyncClient, refnr: str) -> dict | None:
-    """Описание вакансии и отрасль. None, если детали недоступны."""
-    code = base64.b64encode(refnr.encode()).decode()
-    data = await _get(http, DETAIL_URLS, code=code)
-    if not data:
-        return None
-    _sample("деталей", {k: (str(v)[:200] if isinstance(v, str) else v) for k, v in data.items()}, 3000)
-    text = _first(
-        data, "stellenangebotsBeschreibung", "stellenbeschreibung", "beschreibung",
-        "stellenangebotsbeschreibung",
-    )
-    DETAIL_KEYS.update(data)
+DESCRIPTION_KEYS = ("stellenangebotsBeschreibung", "stellenbeschreibung", "beschreibung",
+                    "stellenangebotsbeschreibung")
+
+
+def description_of(data: dict) -> tuple[str, list[str]]:
+    """Текст описания из ответа деталей: (текст, использованные поля).
+
+    Поля проверяются по содержимому после очистки: пробелы и пустой HTML в первом поле
+    не мешают прочитать следующее. Одинаковые блоки не дублируются. Берутся только
+    строки — произвольный JSON в текст не превращается.
+    """
+    blocks, keys, seen = [], [], set()
+    for key in DESCRIPTION_KEYS:
+        value = data.get(key)
+        if not isinstance(value, str):
+            continue
+        clean = german.normalize(value)
+        if not clean or clean in seen:
+            continue
+        seen.add(clean)
+        blocks.append(value.strip())
+        keys.append(key)
+    return "\n\n".join(blocks), keys
+
+
+def parse_details(data: dict) -> dict:
+    """Ответ /jobdetails -> поля для таблицы jobs. state: ok — текст есть, empty — нет."""
+    text, keys = description_of(data)
     pay = [_euro(data.get(f"ausbildungsverguetungJahr{y}")) for y in range(1, 5)]
     return {
+        "state": "ok" if text else "empty",
+        "beschreibung": text,
+        "source_keys": keys,
         "verguetung": "/".join(p for p in pay if p),  # «1100/1200/1300» по годам
-        "beschreibung": str(text or ""),
         "branchengruppe": _text(_first(data, "branchengruppe", "branchenGruppe", "wirtschaftszweig")),
         "branche": _text(_first(data, "branche", "branchenbezeichnung")),
         "fluechtlinge": 1 if data.get("fuerFluechtlingeGeeignet") else 0,
         "zeitarbeit": 1 if data.get("istArbeitnehmerUeberlassung") or data.get("istPrivateArbeitsvermittlung") else 0,
     }
+
+
+async def fetch_details(http: httpx.AsyncClient, refnr: str) -> dict | None:
+    """Детали вакансии (см. parse_details). None — все адреса ответили 403/404;
+    сетевые ошибки и 5xx — исключение httpx.HTTPError (это временные сбои)."""
+    code = base64.b64encode(refnr.encode()).decode()
+    data = await _get(http, DETAIL_URLS, code=code)
+    if not isinstance(data, dict) or not data:
+        return None
+    _sample("деталей", data)
+    DETAIL_KEYS.update(data)
+    return parse_details(data)
 
 
 # --------------------------------------------------------------- геокодер

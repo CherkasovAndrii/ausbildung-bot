@@ -3,10 +3,12 @@
 
 Данные берутся из Jobsuche API запросом по городу (wo + umkreis) и кешируются
 в памяти на несколько часов. Требования к немецкому и зарплата подгружаются
-только для вакансий, которые видны на текущей странице.
+только для вакансий, которые видны на текущей странице. Обзор показывает все ранги,
+включая D, и не сортирует весь город по одной загруженной странице.
 """
 
 import asyncio
+import json
 import logging
 import time
 
@@ -15,7 +17,9 @@ from telegram import InlineKeyboardMarkup
 
 import api
 import db
+import german
 import matching
+import ui
 from ui import B, edit, esc, format_item
 
 log = logging.getLogger("ausbildung-bot")
@@ -30,7 +34,9 @@ GROUPS = {"bf": ("🧭", "Сферы"), "pr": ("🎓", "Профессии"), "a
 SORTS = {"n": "🆕 Новые", "a": "🏢 По компании", "p": "🎓 По профессии"}
 
 _cache: dict[tuple, dict] = {}     # (город, радиус, сфера) -> {"rows", "total", "facets", "at"}
-_details: dict[str, dict] = {}     # refnr -> требования и зарплата для вакансий не из базы
+_details: dict[str, dict] = {}     # refnr -> разбор и зарплата для вакансий не из базы (общий для всех чатов)
+ERROR_RETRY_SEC = 600              # после ошибки загрузки описания — повтор не раньше чем через 10 минут
+CARD_KEYS = ("fetch_state", "de_summary", "verguetung", "zeitarbeit", "positive", "fluechtlinge", "stale")
 
 
 def _check(on: bool) -> str:
@@ -83,28 +89,62 @@ def group_list(entry: dict, kind: str) -> list[tuple[str, int]]:
     return sorted(counts.items(), key=lambda x: (-x[1], x[0].lower()))
 
 
+def forget(refnr: str) -> None:
+    """Описание обновилось в базе — кеш обзора больше не нужен."""
+    _details.pop(refnr, None)
+
+
+def _entry(info: dict, titel: str) -> dict:
+    """Запись кеша из ответа API: разбор заголовка и описания."""
+    text = (info.get("beschreibung") or "")[:30000]
+    analysis = german.analyze(titel, text if info.get("state") == "ok" else "")
+    return {
+        "fetch_state": info.get("state") or "empty", "text": text, "titel": titel, "at": time.time(),
+        "parser": german.PARSER_VERSION, "analysis": analysis,
+        "de_summary": german.dumps(german.summary(analysis)),
+        "verguetung": info.get("verguetung") or "", "zeitarbeit": info.get("zeitarbeit") or 0,
+        "positive": analysis.get("positive") or "", "fluechtlinge": info.get("fluechtlinge") or 0,
+    }
+
+
 async def details_for(jobs: list[dict]) -> dict[str, dict]:
-    """Требования к немецкому и зарплата: из базы, из кеша или загрузкой (только для видимых)."""
+    """Разбор требований и зарплата: из базы, из общего кеша или загрузкой (только видимые).
+
+    Ошибка загрузки не прячет строку про немецкий: вакансия получает состояние error
+    («Описание не загрузилось · повторим позже») и повтор через ERROR_RETRY_SEC.
+    """
     result: dict[str, dict] = {}
     known = {j["refnr"]: j for j in db.jobs_by_refnrs([j["refnr"] for j in jobs])
-             if j["details_status"] == "ok"}
+             if j.get("fetch_state") and not (j["fetch_state"] == "ok" and not j.get("de_summary"))}
     missing = []
     for job in jobs:
         ref = job["refnr"]
         if ref in known:
-            result[ref] = known[ref]
-        elif ref in _details:
-            result[ref] = _details[ref]
+            result[ref] = {k: known[ref].get(k) for k in CARD_KEYS}
+            continue
+        entry = _details.get(ref)
+        if entry and entry["fetch_state"] == "error" and time.time() - entry["at"] > ERROR_RETRY_SEC:
+            entry = None
+        if entry and entry["fetch_state"] != "error" and entry.get("parser") != german.PARSER_VERSION:
+            entry = _entry({"state": entry["fetch_state"], "beschreibung": entry["text"], **entry},
+                           entry.get("titel") or job.get("titel") or "")
+            _details[ref] = entry
+        if entry:
+            result[ref] = entry
         else:
-            missing.append(ref)
+            missing.append(job)
     if missing:
         async with api.client() as http:
-            infos = await asyncio.gather(*(api.fetch_details(http, r) for r in missing),
+            infos = await asyncio.gather(*(api.fetch_details(http, j["refnr"]) for j in missing),
                                          return_exceptions=True)
-        for ref, info in zip(missing, infos):
+        for job, info in zip(missing, infos):
             if isinstance(info, dict):
-                info.update(matching.parse_requirements(info.pop("beschreibung", "")))
-                _details[ref] = result[ref] = info
+                entry = _entry(info, job.get("titel") or "")
+            else:
+                analysis = german.analyze(job.get("titel") or "", "")
+                entry = {"fetch_state": "error", "at": time.time(), "parser": german.PARSER_VERSION,
+                         "analysis": analysis, "de_summary": german.dumps(german.summary(analysis))}
+            _details[job["refnr"]] = result[job["refnr"]] = entry
         while len(_details) > 3000:
             _details.pop(next(iter(_details)))
     return result
@@ -247,12 +287,18 @@ async def list_screen(s: dict, kind: str, idx: int, sort: str, page: int,
     parts = [head + (f"\n<i>{start + 1}–{start + len(chunk)} из {len(rows)}</i>" if rows else "\n\nМест не найдено.")]
     if note:
         parts.append(f"<i>{esc(note)}</i>")
+    cards = []
     for i, job in enumerate(chunk):
-        info = infos.get(job["refnr"]) or {}
-        card = {**job, "verguetung": info.get("verguetung") or ""}
-        parts.append(format_item(start + i + 1, card, matching.requirement_badges(info, s["de_level"])))
-
+        info = infos.get(job["refnr"]) or {"fetch_state": None}
+        card = {**job, **{k: info.get(k) for k in CARD_KEYS}}
+        a, badges = matching.requirement_badges(card, s)
+        cards.append((start + i + 1, card, a, badges))
+    text = ui.join_cards(parts, cards, lambda c, compact: format_item(c[0], c[1], c[3], c[2], compact))
+    here = f"ex:l:{kind}:{idx}:{sort}:{page}"
     kb = []
+    if cards:
+        text += "\n\n<i>Здесь видны все ранги, включая 🔴 D. ❔ N — почему такой ранг</i>"
+        kb += ui.rank_buttons([(n, card["refnr"]) for n, card, _, _ in cards], here)
     if pages > 1:
         nav = []
         if page > 0:
@@ -266,7 +312,37 @@ async def list_screen(s: dict, kind: str, idx: int, sort: str, page: int,
         kb.append([B("🔔 Следить за этой профессией", f"ex:term:{idx}")])
     back = "ex:o" if kind == "all" else f"ex:g:{kind}:0"
     kb.append([B("⬅️ Назад", back), B("🔭 Обзор города", "ex:o")])
-    return "\n\n".join(parts), InlineKeyboardMarkup(kb)
+    return text, InlineKeyboardMarkup(kb)
+
+
+def _find_row(refnr: str) -> dict | None:
+    for entry in _cache.values():
+        for row in entry["rows"]:
+            if row["refnr"] == refnr:
+                return row
+    return None
+
+
+async def on_rank(query, context, refnr: str | None, back: str) -> None:
+    """«Почему такой ранг?» из обзора города; «Назад» возвращает на ту же страницу.
+    (query.answer() уже вызван в bot.on_callback.)"""
+    s = db.get_settings(query.message.chat.id)
+    full = db.job_full(refnr) if refnr else None
+    if full and full.get("fetch_state") and full.get("de_summary"):
+        try:
+            analysis = json.loads(full["de_facts"]) if full.get("de_facts") else None
+        except ValueError:
+            analysis = None
+        text, kb = ui.rank_details(full, matching.assess(full, s), analysis, s["de_level"], back)
+        return await edit(query, text, kb)
+    row = _find_row(refnr) if refnr else None
+    entry = _details.get(refnr or "")
+    if not row or not entry:
+        text, kb = ui.expired_view(back)
+        return await edit(query, text, kb)
+    card = {**row, **{k: entry.get(k) for k in CARD_KEYS}}
+    text, kb = ui.rank_details(card, matching.assess(card, s), entry.get("analysis"), s["de_level"], back)
+    await edit(query, text, kb)
 
 
 # ============================================================ обработчики

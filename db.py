@@ -2,14 +2,28 @@
 
 import copy
 import json
+import logging
+import os
 import secrets
 import sqlite3
 from datetime import datetime, timedelta
 
-from config import ACTIVE_WINDOW_HOURS, DB_PATH, DEFAULT_TERMS
+import german
+from config import (
+    ACTIVE_WINDOW_HOURS,
+    DB_PATH,
+    DEFAULT_TERMS,
+    EMPTY_MAX_ATTEMPTS,
+    EMPTY_RETRY_HOURS,
+    FETCH_MAX_ATTEMPTS,
+    FETCH_RETRY_MIN,
+    REFRESH_DAYS,
+)
+
+log = logging.getLogger("ausbildung-bot")
 
 FMT = "%Y-%m-%d %H:%M:%S"
-SCHEMA_VERSION = "5"
+SCHEMA_VERSION = "6"
 
 DEFAULT_SETTINGS = {
     "terms": [],          # профессии (заполняется DEFAULT_TERMS)
@@ -19,8 +33,8 @@ DEFAULT_SETTINGS = {
     "exclude": [],        # слова-исключения в названии, профессии, фирме
     "min_start": "",      # начало не раньше ГГГГ-ММ-ДД
     "de_level": "B2",     # мой уровень немецкого
-    "strict": False,      # скрывать вакансии с «sehr gute Deutschkenntnisse»
-    "hide_unknown": False,  # скрывать, если уровень немецкого не указан
+    "strict": False,      # скрывать «sehr gute / fließend», если мой уровень ниже C1
+    "hide_unknown": False,  # скрывать, если в прочитанном описании нет требований к немецкому
     "dual": True,         # показывать Duales Studium
     "no_zeitarbeit": False,  # скрывать Zeitarbeit и частные кадровые агентства
     "notify": True,       # присылать уведомления о новых
@@ -47,18 +61,30 @@ JOB_COLUMNS = [
     ("lon", "REAL"),
     ("art", "TEXT DEFAULT ''"),
     ("is_initial", "INTEGER DEFAULT 0"),    # пришла при первой загрузке профессии — не «новая»
-    ("details_status", "TEXT"),             # NULL — не загружали, ok, fail
+    ("details_status", "TEXT"),             # устаревшее (схема ≤5): ok / fail — для отката
     ("details_at", "TEXT DEFAULT ''"),
     ("beschreibung", "TEXT DEFAULT ''"),
     ("branchengruppe", "TEXT DEFAULT ''"),
     ("branche", "TEXT DEFAULT ''"),
     ("fluechtlinge", "INTEGER DEFAULT 0"),
-    ("de_level", "TEXT DEFAULT ''"),        # требуемый уровень немецкого
-    ("de_kind", "TEXT DEFAULT ''"),         # exact / hard / soft / ok / ''
-    ("de_hint", "TEXT DEFAULT ''"),         # фраза из описания
+    ("de_level", "TEXT DEFAULT ''"),        # устаревшее (схема ≤5), не используется
+    ("de_kind", "TEXT DEFAULT ''"),         # устаревшее (схема ≤5), не используется
+    ("de_hint", "TEXT DEFAULT ''"),         # устаревшее (схема ≤5), не используется
     ("positive", "TEXT DEFAULT ''"),        # Sprachkurs, für Geflüchtete, international
     ("zeitarbeit", "INTEGER DEFAULT 0"),    # Arbeitnehmerüberlassung или частное агентство
     ("verguetung", "TEXT DEFAULT ''"),      # зарплата по годам обучения: 1100/1200/1300
+    # --- схема 6: состояние загрузки отдельно от смысла текста
+    ("fetch_state", "TEXT"),                # NULL — не запрашивали; ok / empty / error / failed
+    ("fetch_attempts", "INTEGER DEFAULT 0"),
+    ("next_fetch_at", "TEXT DEFAULT ''"),   # когда повторить (error, empty)
+    ("fetch_error", "TEXT DEFAULT ''"),     # класс последней ошибки, без содержимого ответа
+    ("stale", "INTEGER DEFAULT 0"),         # обновление не удалось, показан прошлый разбор
+    ("parser_version", "TEXT DEFAULT ''"),
+    ("input_hash", "TEXT DEFAULT ''"),      # отпечаток заголовка и описания
+    ("needs_parse", "INTEGER DEFAULT 0"),   # очередь локального переразбора
+    ("de_status", "TEXT DEFAULT ''"),       # found / not_found / conflict
+    ("de_summary", "TEXT DEFAULT ''"),      # компактная сводка для списков (JSON)
+    ("de_facts", "TEXT DEFAULT ''"),        # факты и цитаты (JSON) — грузится только по refnr
 ]
 CHAT_COLUMNS = [
     ("chat_id", "INTEGER PRIMARY KEY"),
@@ -80,7 +106,8 @@ INVITE_COLUMNS = [                          # одноразовые ссылк�
     ("expires_at", "TEXT DEFAULT ''"),
     ("used_by", "INTEGER"),
 ]
-LIST_FIELDS = ", ".join(c for c, _ in JOB_COLUMNS if c != "beschreibung")
+HEAVY_FIELDS = ("beschreibung", "de_facts")
+LIST_FIELDS = ", ".join(c for c, _ in JOB_COLUMNS if c not in HEAVY_FIELDS)
 
 
 def now_str() -> str:
@@ -101,7 +128,32 @@ def _create(con, table: str, columns: list[tuple[str, str]]) -> None:
             con.execute(f"ALTER TABLE {table} ADD COLUMN {col} {decl}")
 
 
+def backup(tag: str) -> str | None:
+    """Копия базы рядом с ней (sqlite backup API — безопасно для открытой базы)."""
+    if not os.path.exists(DB_PATH) or not os.path.getsize(DB_PATH):
+        return None
+    path = f"{DB_PATH}.bak-{tag}-{datetime.now().strftime('%Y%m%d-%H%M%S')}"
+    src, dst = sqlite3.connect(DB_PATH), sqlite3.connect(path)
+    try:
+        src.backup(dst)
+    finally:
+        src.close()
+        dst.close()
+    return path
+
+
 def init_db() -> None:
+    schema = None
+    if os.path.exists(DB_PATH):
+        with db() as con:
+            has_meta = con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='meta'").fetchone()
+            if has_meta:
+                row = con.execute("SELECT value FROM meta WHERE key='schema'").fetchone()
+                schema = row[0] if row else None
+    if schema not in (None, SCHEMA_VERSION):
+        path = backup(f"schema{schema}")
+        if path:
+            log.info("Резервная копия базы перед миграцией %s -> %s: %s", schema, SCHEMA_VERSION, path)
     with db() as con:
         _create(con, "jobs", JOB_COLUMNS)
         _create(con, "chats", CHAT_COLUMNS)
@@ -112,7 +164,8 @@ def init_db() -> None:
         )
         _create(con, "users", USER_COLUMNS)
         _create(con, "invites", INVITE_COLUMNS)
-    schema = get_meta("schema")
+        con.execute("CREATE INDEX IF NOT EXISTS jobs_needs_parse ON jobs (needs_parse) WHERE needs_parse=1")
+    now = now_str()
     with db() as con:
         if schema in (None, "1"):
             # вакансии из версии до поддержки формата v6 были без дат и мест
@@ -126,8 +179,21 @@ def init_db() -> None:
         elif schema in ("3", "4"):
             # в схемах 3–4 не сохранялись Zeitarbeit и зарплата — перезагрузим описания
             con.execute("UPDATE jobs SET details_status=NULL WHERE details_status='ok'")
-        con.execute("UPDATE chats SET notify_since=? WHERE notify_since=''", (now_str(),))
+        if schema in ("2", "3", "4", "5"):
+            # схема 6: состояние загрузки отдельно от разбора. Тексты уже в базе — разбираем
+            # их локально (без сети); «ok» без текста станет empty и уйдёт на перезапрос.
+            # first_seen, last_seen, is_initial, подписки и история уведомлений не меняются.
+            con.execute("UPDATE jobs SET fetch_state='ok', needs_parse=1 "
+                        "WHERE fetch_state IS NULL AND details_status='ok'")
+            con.execute("UPDATE jobs SET fetch_state='error', fetch_attempts=1, next_fetch_at=?, "
+                        "needs_parse=1 WHERE fetch_state IS NULL AND details_status='fail'", (now,))
+        con.execute("UPDATE chats SET notify_since=? WHERE notify_since=''", (now,))
     set_meta("schema", SCHEMA_VERSION)
+    if get_meta("parser_version") != german.PARSER_VERSION:
+        # новая версия разбора: всё загруженное переразбирается локально, порциями
+        with db() as con:
+            con.execute("UPDATE jobs SET needs_parse=1 WHERE fetch_state IS NOT NULL")
+        set_meta("parser_version", german.PARSER_VERSION)
 
 
 # ------------------------------------------------------------------- meta
@@ -303,7 +369,9 @@ def save_jobs(rows: list[dict], now: str, initial: bool) -> list[dict]:
             params = {**row, "now": now, "tok": f"|{row['suchbegriff']}|",
                       "initial": 1 if initial else 0}
             cur = con.execute(
-                "UPDATE jobs SET titel=:titel, beruf=:beruf, arbeitgeber=:arbeitgeber, plz=:plz, "
+                "UPDATE jobs SET needs_parse = CASE WHEN titel != :titel AND fetch_state IS NOT NULL "
+                "  THEN 1 ELSE needs_parse END, "
+                "titel=:titel, beruf=:beruf, arbeitgeber=:arbeitgeber, plz=:plz, "
                 "ort=:ort, region=:region, eintrittsdatum=:eintrittsdatum, "
                 "veroeffentlicht=:veroeffentlicht, externe_url=:externe_url, lat=:lat, lon=:lon, "
                 "art=:art, last_seen=:now, begriffe = CASE "
@@ -350,28 +418,146 @@ def jobs_by_refnrs(refnrs: list[str]) -> list[dict]:
         return [dict(r) for r in rows]
 
 
-def save_details(refnr: str, info: dict | None, status: str, now: str) -> None:
+def job_full(refnr: str) -> dict | None:
+    """Вакансия со всеми полями, включая описание и факты с цитатами."""
     with db() as con:
-        if info is None:
-            con.execute(
-                "UPDATE jobs SET details_status=?, details_at=? WHERE refnr=?", (status, now, refnr)
-            )
-            return
+        row = con.execute("SELECT * FROM jobs WHERE refnr=?", (refnr,)).fetchone()
+    return dict(row) if row else None
+
+
+def _store_analysis(con, refnr: str, titel: str, text: str, analysis: dict) -> None:
+    con.execute(
+        "UPDATE jobs SET parser_version=?, input_hash=?, needs_parse=0, de_status=?, de_summary=?, "
+        "de_facts=?, positive=? WHERE refnr=?",
+        (german.PARSER_VERSION, german.fingerprint(titel, text), analysis["status"],
+         german.dumps(german.summary(analysis)), german.dumps(analysis), analysis.get("positive") or "",
+         refnr),
+    )
+
+
+def _later(now: str, **delta) -> str:
+    return (datetime.strptime(now, FMT) + timedelta(**delta)).strftime(FMT)
+
+
+def save_fetch_result(refnr: str, info: dict, now: str) -> str:
+    """Ответ API получен (info["state"]: ok — есть текст, empty — текста нет).
+
+    Зарплата, отрасль и прочие поля сохраняются и при пустом тексте. Если раньше текст
+    был, а теперь пришёл пустой ответ, прошлый разбор остаётся (stale=1).
+    Возвращает итоговое состояние загрузки.
+    """
+    with db() as con:
+        row = con.execute(
+            "SELECT titel, beschreibung, fetch_state, fetch_attempts FROM jobs WHERE refnr=?", (refnr,)
+        ).fetchone()
+        if not row:
+            return ""
+        fields = {
+            "verguetung": info.get("verguetung") or "", "branchengruppe": info.get("branchengruppe") or "",
+            "branche": info.get("branche") or "", "fluechtlinge": info.get("fluechtlinge") or 0,
+            "zeitarbeit": info.get("zeitarbeit") or 0, "now": now, "refnr": refnr,
+        }
         con.execute(
-            "UPDATE jobs SET details_status=:status, details_at=:now, beschreibung=:beschreibung, "
-            "branchengruppe=:branchengruppe, branche=:branche, fluechtlinge=:fluechtlinge, "
-            "de_level=:de_level, de_kind=:de_kind, de_hint=:de_hint, positive=:positive, "
-            "zeitarbeit=:zeitarbeit, verguetung=:verguetung WHERE refnr=:refnr",
-            {**info, "status": status, "now": now, "refnr": refnr},
+            "UPDATE jobs SET verguetung=:verguetung, branchengruppe=:branchengruppe, branche=:branche, "
+            "fluechtlinge=:fluechtlinge, zeitarbeit=:zeitarbeit, details_at=:now, details_status='ok', "
+            "fetch_error='' WHERE refnr=:refnr",
+            fields,
         )
+        text = info.get("beschreibung") or ""
+        if info.get("state") == "ok" and text:
+            con.execute("UPDATE jobs SET fetch_state='ok', fetch_attempts=0, next_fetch_at='', stale=0, "
+                        "beschreibung=? WHERE refnr=?", (text, refnr))
+            _store_analysis(con, refnr, row["titel"], text, german.analyze(row["titel"], text))
+            return "ok"
+        if row["fetch_state"] == "ok" and german.normalize(row["beschreibung"] or ""):
+            con.execute("UPDATE jobs SET stale=1 WHERE refnr=?", (refnr,))
+            return "ok"
+        attempts = (row["fetch_attempts"] or 0) + 1 if row["fetch_state"] == "empty" else 1
+        retry = _later(now, hours=EMPTY_RETRY_HOURS) if attempts < EMPTY_MAX_ATTEMPTS else ""
+        con.execute("UPDATE jobs SET fetch_state='empty', fetch_attempts=?, next_fetch_at=?, beschreibung='' "
+                    "WHERE refnr=?", (attempts, retry, refnr))
+        _store_analysis(con, refnr, row["titel"], "", german.analyze(row["titel"], ""))
+        return "empty"
 
 
-def mark_details_failed(refnrs: list[str], now: str) -> None:
+def save_fetch_error(refnr: str, now: str, error: str) -> str:
+    """Временная ошибка API. Повторы с паузами, потом failed («проверить вручную»).
+
+    Удачный прошлый разбор не затирается — только помечается stale.
+    """
     with db() as con:
-        con.executemany(
-            "UPDATE jobs SET details_status='fail', details_at=? WHERE refnr=? AND details_status IS NULL",
-            [(now, r) for r in refnrs],
+        row = con.execute(
+            "SELECT titel, beschreibung, fetch_state, fetch_attempts FROM jobs WHERE refnr=?", (refnr,)
+        ).fetchone()
+        if not row:
+            return ""
+        if row["fetch_state"] == "ok":
+            con.execute("UPDATE jobs SET stale=1, fetch_error=?, details_at=? WHERE refnr=?",
+                        (error[:60], now, refnr))
+            return "ok"
+        attempts = (row["fetch_attempts"] or 0) + 1
+        if row["fetch_state"] == "empty":
+            retry = _later(now, hours=EMPTY_RETRY_HOURS) if attempts < EMPTY_MAX_ATTEMPTS else ""
+            con.execute("UPDATE jobs SET fetch_attempts=?, next_fetch_at=?, fetch_error=? WHERE refnr=?",
+                        (attempts, retry, error[:60], refnr))
+            return "empty"
+        if attempts >= FETCH_MAX_ATTEMPTS:
+            state, retry = "failed", ""
+        else:
+            state, retry = "error", _later(now, minutes=FETCH_RETRY_MIN[attempts - 1])
+        con.execute(
+            "UPDATE jobs SET fetch_state=?, fetch_attempts=?, next_fetch_at=?, fetch_error=?, "
+            "details_status='fail', details_at=? WHERE refnr=?",
+            (state, attempts, retry, error[:60], now, refnr),
         )
+        # уровень из заголовка всё равно покажем: «B2 в заголовке · описание недоступно»
+        _store_analysis(con, refnr, row["titel"], "", german.analyze(row["titel"], ""))
+        return state
+
+
+def fetch_queue(now: str) -> list[dict]:
+    """Активные вакансии, которым нужно (пере)загрузить описание."""
+    refresh_before = (datetime.strptime(now, FMT) - timedelta(days=REFRESH_DAYS)).strftime(FMT)
+    with db() as con:
+        cutoff = _active_cutoff(con)
+        rows = con.execute(
+            f"SELECT {LIST_FIELDS} FROM jobs WHERE last_seen >= ? AND ("
+            "  fetch_state IS NULL"
+            "  OR (fetch_state IN ('error', 'empty') AND next_fetch_at != '' AND next_fetch_at <= ?)"
+            "  OR (fetch_state = 'ok' AND details_at < ?))",
+            (cutoff, now, refresh_before),
+        )
+        return [dict(r) for r in rows]
+
+
+def reparse_batch(limit: int = 300) -> int:
+    """Локальный переразбор порцией (без сети). Порция — одна транзакция: прерывание
+    откатывает только её, флаг needs_parse остаётся, и следующий запуск продолжит."""
+    now = now_str()
+    with db() as con:
+        rows = con.execute(
+            "SELECT refnr, titel, beschreibung, fetch_state FROM jobs WHERE needs_parse=1 LIMIT ?", (limit,)
+        ).fetchall()
+        for r in rows:
+            text = r["beschreibung"] or ""
+            state = r["fetch_state"]
+            if state is None:
+                con.execute("UPDATE jobs SET needs_parse=0 WHERE refnr=?", (r["refnr"],))
+                continue
+            if state == "ok" and not german.normalize(text):
+                # старые версии сохраняли «ok» и без текста — это пустой ответ, перезапросим
+                con.execute("UPDATE jobs SET fetch_state='empty', fetch_attempts=0, next_fetch_at=? "
+                            "WHERE refnr=?", (now, r["refnr"]))
+                text = ""
+            elif state != "ok":
+                text = ""
+            _store_analysis(con, r["refnr"], r["titel"], text, german.analyze(r["titel"], text))
+    return len(rows)
+
+
+def reparse_pending() -> int:
+    with db() as con:
+        return con.execute("SELECT COUNT(*) FROM jobs WHERE needs_parse=1").fetchone()[0]
 
 
 def branch_counts(limit: int = 24) -> list[tuple[str, int]]:
@@ -432,10 +618,10 @@ def stats() -> dict:
             "active": one("SELECT COUNT(*) FROM jobs WHERE last_seen >= ?", cutoff),
             "week": one("SELECT COUNT(*) FROM jobs WHERE first_seen >= ? AND is_initial=0", week_ago),
             "with_details": one(
-                "SELECT COUNT(*) FROM jobs WHERE last_seen >= ? AND details_status='ok'", cutoff
+                "SELECT COUNT(*) FROM jobs WHERE last_seen >= ? AND fetch_state='ok'", cutoff
             ),
-            "with_level": one(
-                "SELECT COUNT(*) FROM jobs WHERE last_seen >= ? AND details_status='ok' AND de_kind != ''",
+            "unavailable": one(
+                "SELECT COUNT(*) FROM jobs WHERE last_seen >= ? AND fetch_state IN ('empty', 'error', 'failed')",
                 cutoff,
             ),
             "lifetime": one(
