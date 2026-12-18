@@ -4,6 +4,7 @@ import hashlib
 import html
 import re
 from datetime import datetime
+from urllib.parse import quote
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.error import BadRequest
@@ -12,6 +13,7 @@ import matching
 
 esc = html.escape
 JOB_URL = "https://www.arbeitsagentur.de/jobsuche/jobdetail/{refnr}"
+MAPS_URL = "https://www.google.com/maps/search/?api=1&query={query}"
 MAX_TEXT = 3900          # лимит Telegram — 4096 символов видимого текста
 MAX_CALLBACK = 64        # лимит Telegram на callback_data, байт
 
@@ -43,17 +45,46 @@ def visible_len(text: str) -> int:
     return len(plain.encode("utf-16-le")) // 2
 
 
-def format_item(n: int, job: dict, badges: list[str], a: dict | None = None, compact: bool = False) -> str:
-    """Карточка вакансии в списке. Весь текст экранируется здесь и только здесь."""
-    title = job.get("titel") or job.get("beruf") or "Ausbildung"
-    lines = [f"<b>{n}. {esc(_cut(title, 70) if compact else title)}</b>"]
+def place_text(job: dict) -> str:
+    """«Straße, 03046 Cottbus (Brandenburg)» — как показываем в карточке."""
     where = " ".join(x for x in (job.get("plz"), job.get("ort")) if x)
     region = job.get("region") or ""
     if region and region.lower() not in (job.get("ort") or "").lower():
         where += f" ({region})"
+    street = job.get("strasse") or ""
+    return f"{street}, {where}" if street and where.strip() else where.strip()
+
+
+def maps_url(job: dict) -> str | None:
+    """Ссылка на Google Maps: точка по координатам Arbeitsagentur, иначе поиск по адресу."""
+    lat, lon = job.get("lat"), job.get("lon")
+    try:
+        if lat not in (None, "") and lon not in (None, ""):
+            return MAPS_URL.format(query=f"{float(lat):.6f},{float(lon):.6f}")
+    except (TypeError, ValueError):
+        pass
+    parts = [job.get("strasse"), " ".join(x for x in (job.get("plz"), job.get("ort")) if x), job.get("region")]
+    place = ", ".join(p for p in parts if p)
+    if not place:
+        return None
+    return MAPS_URL.format(query=quote(f"{place}, Deutschland", safe=","))
+
+
+def format_item(n: int, job: dict, badges: list[str], a: dict | None = None, compact: bool = False) -> str:
+    """Карточка вакансии в списке. Весь текст экранируется здесь и только здесь."""
+    title = job.get("titel") or job.get("beruf") or "Ausbildung"
+    lines = [f"<b>{n}. {esc(_cut(title, 70) if compact else title)}</b>"]
+    where = place_text(job)
+    if compact:
+        where = _cut(where, 45)
+    url = maps_url(job)
+    if where:
+        place = f'<a href="{esc(url)}">{esc(where)}</a>' if url else esc(where)
+    else:
+        place = f'<a href="{esc(url)}">на карте</a>' if url else ""
     firm = job.get("arbeitgeber") or ""
     sub = [f"🏢 {esc(_cut(firm, 40) if compact else firm)}" if firm else "",
-           f"📍 {esc(where)}" if where.strip() else ""]
+           f"📍 {place}" if place else ""]
     lines.append(" · ".join(x for x in sub if x))
     info = [f"🗓 начало {de_date(job['eintrittsdatum'])}" if job.get("eintrittsdatum") else ""]
     pay = (job.get("verguetung") or "").split("/")
@@ -186,10 +217,10 @@ def rank_details(job: dict, a: dict, analysis: dict | None, user_level: str, bac
     if visible_len(text) > MAX_TEXT:
         text = text[:MAX_TEXT]
         text = text[:text.rfind("\n")] + "\n…"
-    kb = InlineKeyboardMarkup([
-        [InlineKeyboardButton("🔗 Открыть вакансию", url=JOB_URL.format(refnr=job["refnr"]))],
-        [B("⬅️ Назад к списку", back)],
-    ])
+    links = [InlineKeyboardButton("🔗 Открыть вакансию", url=JOB_URL.format(refnr=job["refnr"]))]
+    if maps_url(job):
+        links.append(InlineKeyboardButton("🗺 На карте", url=maps_url(job)))
+    kb = InlineKeyboardMarkup([links, [B("⬅️ Назад к списку", back)]])
     return text, kb
 
 

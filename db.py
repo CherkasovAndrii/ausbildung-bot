@@ -53,6 +53,7 @@ JOB_COLUMNS = [
     ("eintrittsdatum", "TEXT DEFAULT ''"),
     ("veroeffentlicht", "TEXT DEFAULT ''"),
     ("externe_url", "TEXT DEFAULT ''"),
+    ("strasse", "TEXT DEFAULT ''"),         # улица из адреса места работы, если есть
     ("suchbegriff", "TEXT DEFAULT ''"),
     ("first_seen", "TEXT NOT NULL DEFAULT ''"),
     ("last_seen", "TEXT NOT NULL DEFAULT ''"),
@@ -366,13 +367,13 @@ def save_jobs(rows: list[dict], now: str, initial: bool) -> list[dict]:
     new = []
     with db() as con:
         for row in rows:
-            params = {**row, "now": now, "tok": f"|{row['suchbegriff']}|",
+            params = {"strasse": "", **row, "now": now, "tok": f"|{row['suchbegriff']}|",
                       "initial": 1 if initial else 0}
             cur = con.execute(
                 "UPDATE jobs SET needs_parse = CASE WHEN titel != :titel AND fetch_state IS NOT NULL "
                 "  THEN 1 ELSE needs_parse END, "
                 "titel=:titel, beruf=:beruf, arbeitgeber=:arbeitgeber, plz=:plz, "
-                "ort=:ort, region=:region, eintrittsdatum=:eintrittsdatum, "
+                "ort=:ort, region=:region, strasse=:strasse, eintrittsdatum=:eintrittsdatum, "
                 "veroeffentlicht=:veroeffentlicht, externe_url=:externe_url, lat=:lat, lon=:lon, "
                 "art=:art, last_seen=:now, begriffe = CASE "
                 "  WHEN instr(begriffe, :tok) > 0 THEN begriffe "
@@ -383,10 +384,10 @@ def save_jobs(rows: list[dict], now: str, initial: bool) -> list[dict]:
             )
             if cur.rowcount == 0:
                 con.execute(
-                    "INSERT INTO jobs (refnr, titel, beruf, arbeitgeber, plz, ort, region, "
+                    "INSERT INTO jobs (refnr, titel, beruf, arbeitgeber, plz, ort, region, strasse, "
                     "eintrittsdatum, veroeffentlicht, externe_url, suchbegriff, begriffe, lat, lon, "
                     "art, is_initial, first_seen, last_seen) VALUES (:refnr, :titel, :beruf, "
-                    ":arbeitgeber, :plz, :ort, :region, :eintrittsdatum, :veroeffentlicht, "
+                    ":arbeitgeber, :plz, :ort, :region, :strasse, :eintrittsdatum, :veroeffentlicht, "
                     ":externe_url, :suchbegriff, :tok, :lat, :lon, :art, :initial, :now, :now)",
                     params,
                 )

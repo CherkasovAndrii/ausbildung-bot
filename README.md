@@ -26,6 +26,9 @@ direkt aus diesem Repository deployt.
   als einzelne Meldungen.
 - **Ausbildungsvergütung**: Ist sie in der Anzeige angegeben, zeigt die Stellenkarte die
   Vergütung im ersten Ausbildungsjahr.
+- **Ort auf der Karte**: Der Ort in jeder Stellenkarte („📍“) ist ein Link zu Google Maps —
+  genau auf die Koordinaten aus der Anzeige, ohne Koordinaten per Adresssuche (Straße, PLZ,
+  Ort). So sieht man sofort, in welchem Stadtteil der Betrieb liegt.
 - **Bewertung nach Anforderungen**: Der Bot lädt die Stellenbeschreibung jeder passenden
   Stelle, wertet Titel und Beschreibung aus und vergibt einen Rang A–D für das eigene
   Sprachniveau (siehe unten). Unter jeder Liste erklärt „❔ N“, warum eine Stelle diesen

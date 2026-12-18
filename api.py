@@ -132,6 +132,7 @@ def normalize(item: dict, term: str) -> dict | None:
     lat = loc.get("breite") or coords.get("lat")
     lon = loc.get("laenge") or coords.get("lon")
     addr = loc["adresse"] if isinstance(loc.get("adresse"), dict) else loc
+    _sample("адреса", addr)
     return {
         "refnr": refnr,
         "titel": _text(_first(item, "titel", "stellenangebotsTitel", "stellenbezeichnung")),
@@ -140,6 +141,7 @@ def normalize(item: dict, term: str) -> dict | None:
         "plz": str(addr["plz"]).zfill(5) if addr.get("plz") else "",
         "ort": _text(addr.get("ort")),
         "region": region_name(_text(addr.get("region"))),
+        "strasse": _text(addr.get("strasse")),   # бывает не у всех вакансий
         "eintrittsdatum": _datum(_first(item, "eintrittsdatum", "eintrittszeitraum")),
         "veroeffentlicht": _datum(_first(
             item, "aktuelleVeroeffentlichungsdatum", "veroeffentlichungszeitraum",
